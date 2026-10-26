@@ -304,9 +304,18 @@ ohos_unittest("SecurityGuardDataCollectSaTest") {
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_provider_session_service.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_provider_callback_proxy.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_result_callback_proxy.cpp",
+      "${sg_root_dir}/frameworks/common/collect/src/auth_event/auth_event_callback_stub.cpp",
+      "${sg_root_dir}/frameworks/common/collect/src/auth_event/auth_provider_callback_stub.cpp",
+      "${sg_root_dir}/frameworks/common/collect/src/auth_event/auth_result_callback_stub.cpp",
       "sa/auth_event_subscribe_manager_test.cpp",
       "sa/auth_coordinator_test.cpp",
       "sa/auth_provider_session_service_test.cpp",
+      "sa/auth_event_callback_proxy_test.cpp",
+      "sa/auth_provider_callback_proxy_test.cpp",
+      "sa/auth_result_callback_proxy_test.cpp",
+      "sa/auth_event_reporter_test.cpp",
+      "sa/auth_callback_stub_test.cpp",
+      "sa/auth_event_session_service_test.cpp",
     ]
   }
 

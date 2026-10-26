@@ -13,7 +13,7 @@
 
 group("fuzztest") {
   testonly = true
-  deps = [ 
+  deps = [
     "acquiredatasubscribemanager_fuzzer:AcquireDataSubscribeManagerFuzzTest" ,
     "database_fuzzer:DatabaseFuzzTest" ,
     "databasehelper_fuzzer:DatabaseHelperFuzzTest" ,
@@ -21,6 +21,8 @@ group("fuzztest") {
     "datacollectmanagercallbackproxy_fuzzer:DataCollectManagerCallbackProxyFuzzTest" ,
     "datacollectmanagerservice_fuzzer:DataCollectManagerServiceFuzzTest" ,
     "securityeventquerycallbackproxy_fuzzer:SecurityEventQueryCallbackProxyFuzzTest",
-    "datacollectmanagerserviceclib_fuzzer:DataCollectManagerServiceClibFuzzTest"
+    "datacollectmanagerserviceclib_fuzzer:DataCollectManagerServiceClibFuzzTest",
+    "authcoordinator_fuzzer:AuthCoordinatorFuzzTest",
+    "authcallbackstub_fuzzer:AuthCallbackStubFuzzTest",
   ]
 }
