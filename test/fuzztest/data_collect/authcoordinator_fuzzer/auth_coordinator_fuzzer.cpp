@@ -90,8 +90,8 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
     AuthEvent event(eventId, content);
     coordinator.SetAuthResult(nullptr, event, authStrategy);
 
-    // fuzz NotifyClientStatusChanged
-    coordinator.NotifyClientStatusChanged();
+    // fuzz NotifyClientStatusChanged（PR #543: 按 serviceId 过滤）
+    coordinator.NotifyClientStatusChanged(content);
 
     // fuzz IsProviderAllowed
     AuthCoordinator::IsProviderAllowed();

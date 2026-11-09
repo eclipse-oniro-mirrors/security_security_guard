@@ -349,7 +349,7 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventNoSession001, TestSize.Level0)
     auto ctx = MakeRoutingContext(2001);
     AuthCoordinator::DispatchResult result;
     AuthEventInfo eventInfo(2001, "v1", "content");
-    AuthCoordinator::DispatchParams params{1, eventInfo, *ctx, result, ctx};
+    AuthCoordinator::DispatchParams params{eventInfo, *ctx, result, ctx};
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.DispatchEventToClients(params);
     EXPECT_EQ(ctx->sentClientCount, 0u);
@@ -377,7 +377,7 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventDegrader001, TestSize.Level0)
     AuthClientStatus status(session->GetClientId(), true);  // isDegraded=true
     AuthEventInfo eventInfo(2002, "v1", "content");
     eventInfo.SetClientStatus({status});
-    AuthCoordinator::DispatchParams dp{1, eventInfo, *ctx, result, ctx};
+    AuthCoordinator::DispatchParams dp{eventInfo, *ctx, result, ctx};
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.DispatchEventToClients(dp);
     EXPECT_EQ(ctx->sentClientCount, 0u);  // degrader 不计入 sentClientCount
@@ -403,7 +403,7 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventNormal001, TestSize.Level0)
     auto ctx = MakeRoutingContext(2003);
     AuthCoordinator::DispatchResult result;
     AuthEventInfo eventInfo(2003, "v1", "content");
-    AuthCoordinator::DispatchParams dp{1, eventInfo, *ctx, result, ctx};
+    AuthCoordinator::DispatchParams dp{eventInfo, *ctx, result, ctx};
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.DispatchEventToClients(dp);
     EXPECT_EQ(ctx->sentClientCount, 1u);
@@ -418,7 +418,7 @@ HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyDeny001, TestSize.Level0)
     auto ctx = MakeRoutingContext(3001);
     ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::DENY, 3001);
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::DENY, 3001, "client_deny_3001");
     EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
     EXPECT_TRUE(ctx->completed);
     EXPECT_TRUE(ctx->resultPromiseSatisfied);
@@ -431,7 +431,7 @@ HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyAllAllow001, TestSize.Level0)
     ctx->sentClientCount = 0;
     ctx->defaultDenyCount = 0;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3002);
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3002, "client_allow_3002");
     EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
     EXPECT_TRUE(ctx->completed);
     EXPECT_TRUE(ctx->resultPromiseSatisfied);
@@ -443,7 +443,7 @@ HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyPartial001, TestSize.Level0)
     ctx->sentClientCount = 2;  // 还有未回填的 client → 不完成
     ctx->defaultDenyCount = 0;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3003);
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3003, "client_partial_3003");
     EXPECT_FALSE(ctx->completed);
 }
 
@@ -454,10 +454,46 @@ HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyNullPromise001, TestSize.Level
     ctx->sentClientCount = 0;
     ctx->defaultDenyCount = 0;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3004);
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3004, "client_null_3004");
     EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
     EXPECT_TRUE(ctx->completed);
     EXPECT_FALSE(ctx->resultPromiseSatisfied);  // promise null 不置 true
+}
+
+// ============== HandleTimeoutClient ==============
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientDeny001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3501);
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c1", AuthStrategy::DENY);
+    // PR #544: 超时场景 clientResults 统一记 TIMEOUT（表示超时未回填），mergedAuthStrategy 才记 DENY
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::TIMEOUT);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    EXPECT_TRUE(ctx->completed);
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientAllow001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3502);
+    ctx->clientPromises["c2"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c2", AuthStrategy::ALLOW);
+    // ALLOW 超时：clientResults 记 TIMEOUT，不触发阻断
+    EXPECT_EQ(ctx->clientResults["c2"], AuthStrategy::TIMEOUT);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+    EXPECT_FALSE(ctx->completed);
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientSatisfiedPromise001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3503);
+    ctx->clientPromises["c3"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->satisfiedClientIds.insert("c3");  // 已满足 → 不重复 set_value
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c3", AuthStrategy::DENY);
+    EXPECT_EQ(ctx->clientResults["c3"], AuthStrategy::TIMEOUT);
 }
 
 // ============== DecrementCounters ==============
@@ -701,7 +737,19 @@ HWTEST_F(AuthCoordinatorTest, CollectClientInfosWithSessions001, TestSize.Level0
 HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoProvider001, TestSize.Level0)
 {
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.NotifyClientStatusChanged();
+    coordinator.NotifyClientStatusChanged("svc_no_provider");
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoMatch001, TestSize.Level0)
+{
+    // provider 存在但 serviceId 不匹配 → 不回调
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(0);  // 不应有 IPC
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7300, 7300, cb, "svc_match", providerRemote);
+    coordinator.NotifyClientStatusChanged("svc_no_match");
     SUCCEED();
 }
 
@@ -711,8 +759,8 @@ HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedValid001, TestSize.Level0
     EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
     sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.CreateAuthProvider(7300, 7300, cb, "svc", providerRemote);
-    coordinator.NotifyClientStatusChanged();
+    coordinator.CreateAuthProvider(7301, 7301, cb, "svc_match", providerRemote);
+    coordinator.NotifyClientStatusChanged("svc_match");
     SUCCEED();
 }
 
