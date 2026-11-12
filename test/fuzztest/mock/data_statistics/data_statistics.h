@@ -23,9 +23,12 @@ namespace OHOS::Security::SecurityGuard {
 class DataStatistics final {
 public:
     static DataStatistics &GetInstance();
-    void IncrementRequestDataSubmit(uint64_t count = 1);
-    void IncrementInsertEvents(uint64_t count = 1);
-    void IncrementPublishEvents(uint64_t count = 1);
+
+    // 按 eventId 维护的计数器（5min 周期打印增量后 reset）
+    void IncrementRecv(int64_t eventId);
+    void IncrementTokenDrop(int64_t eventId);
+    void IncrementQueueDrop(int64_t eventId);
+    void IncrementPublish(int64_t eventId);
 
 private:
     DataStatistics();

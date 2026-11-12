@@ -76,7 +76,6 @@ public:
     void RecoverDeviceId();
     void InitEventQueue();
     void DeInitEventQueue();
-    void StartTokenBucketTask();
     void StopTokenBucketTask();
     std::map<std::string, std::shared_ptr<ClientSession>> GetAuditClientSessionMap();
 private:
@@ -186,7 +185,6 @@ private:
     std::vector<SecEvent> events_ {};
     std::vector<SecurityCollector::Event> notifyEvents_ {};
     size_t eventsBuffSize_ {};
-    std::atomic<int32_t> tokenBucket_{};
     std::atomic<bool> isStopTokenBucketTask_ {false};
     std::map<std::string, std::set<int64_t>> reportedStickyEvents_;
     bool HasStickyEventReported(int64_t eventId, const std::string &clientId);

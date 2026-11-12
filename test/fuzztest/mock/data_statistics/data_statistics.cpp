@@ -30,15 +30,19 @@ DataStatistics &DataStatistics::GetInstance()
     return instance;
 }
 
-void DataStatistics::IncrementRequestDataSubmit(uint64_t count)
+void DataStatistics::IncrementRecv(int64_t eventId)
 {
 }
 
-void DataStatistics::IncrementInsertEvents(uint64_t count)
+void DataStatistics::IncrementTokenDrop(int64_t eventId)
 {
 }
 
-void DataStatistics::IncrementPublishEvents(uint64_t count)
+void DataStatistics::IncrementQueueDrop(int64_t eventId)
+{
+}
+
+void DataStatistics::IncrementPublish(int64_t eventId)
 {
 }
 

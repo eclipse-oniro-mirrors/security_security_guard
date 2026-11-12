@@ -99,8 +99,8 @@ namespace {
     constexpr size_t MAX_DISTRIBUTE_LENS = 100;
     std::string TRUST_LIST_FILE_PATH_PRE = "/system/etc/";
     const std::string TRUST_LIST_FILE_PATH = TRUST_LIST_FILE_PATH_PRE + SECURITY_GUARD_CONFIG_UPDATE_TRUST_LIST_SOURCE;
-    constexpr int32_t TOKEN_BUCKET_MAX_SIZE = 12000;
-    constexpr int32_t TOKEN_BUCKET_STEP_SIZE = 20;
+    constexpr int32_t TOKEN_BUCKET_MAX_SIZE = 60000;
+    constexpr int32_t TOKEN_BUCKET_STEP_SIZE = 100;
     constexpr int32_t TOKEN_BUCKET_INTERVAL_TIME = 1000;
     ffrt::thread g_tokenBucketThread {};
     #ifdef HICOLLIE_ENABLE
@@ -143,7 +143,6 @@ void DataCollectManagerService::OnStart()
     }
     AcquireDataSubscribeManager::GetInstance().InitEventQueue();
     AcquireDataSubscribeManager::GetInstance().SubscriberEventOnSgStart();
-    AcquireDataSubscribeManager::GetInstance().StartTokenBucketTask();
     if (!Publish(this)) {
         SGLOGE("Publish error");
         return;
@@ -226,7 +225,8 @@ ErrCode DataCollectManagerService::RequestDataSubmit(int64_t eventId, const std:
     int32_t prev = tokenBucket_.fetch_sub(1);
     if (prev <= 0) {
         tokenBucket_.fetch_add(1);
-        DataStatistics::GetInstance().IncrementRequestDataSubmit();
+        DataStatistics::GetInstance().IncrementTokenDrop(eventId);
+        SGLOGW("tokenDrop eventId=%{public}" PRId64, eventId);
         return FAILED;
     }
     SecurityCollector::Event event {};

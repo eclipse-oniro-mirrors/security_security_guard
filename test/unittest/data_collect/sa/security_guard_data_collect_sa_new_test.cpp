@@ -775,7 +775,6 @@ HWTEST_F(SecurityGuardDataCollectSaNewTest, PublishEventToSub_FileEventId_Test, 
     });
     EXPECT_CALL(*(DataFormat::GetInterface()), CheckRiskContent).WillRepeatedly(Return(true));
     EXPECT_CALL(SecurityCollector::DataCollection::GetInstance(), SubscribeCollectors).WillRepeatedly(Return(SUCCESS));
-    AcquireDataSubscribeManager::GetInstance().tokenBucket_.store(0);
     bool ret = AcquireDataSubscribeManager::GetInstance().PublishEventToSub(event);
     EXPECT_TRUE(ret);
     AcquireDataSubscribeManager::GetInstance().DestoryClient("auditGroup", "file_client");
@@ -808,7 +807,6 @@ HWTEST_F(SecurityGuardDataCollectSaNewTest, PublishEventToSub_WithFlagAndFileEve
     SecurityCollector::Event event{
         .eventId = 0x01C000007, .version = "version", .content = "content", .eventSubscribes = {"flag_client"}};
     EXPECT_CALL(*(DataFormat::GetInterface()), CheckRiskContent).WillRepeatedly(Return(true));
-    AcquireDataSubscribeManager::GetInstance().tokenBucket_.store(1);
     bool result = AcquireDataSubscribeManager::GetInstance().PublishEventToSub(event);
     EXPECT_TRUE(result);
     AcquireDataSubscribeManager::GetInstance().DestoryClient("auditGroup", "flag_client");

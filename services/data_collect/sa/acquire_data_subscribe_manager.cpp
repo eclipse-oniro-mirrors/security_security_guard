@@ -57,10 +57,6 @@ namespace {
 
     std::atomic<uint32_t> g_taskCount = 0;
     std::atomic<uint32_t> g_crucialTaskCount = 0;
-    constexpr int32_t TOKEN_BUCKET_STEP_SIZE = 500;
-    constexpr int32_t TOKEN_BUCKET_MAX_SIZE = TOKEN_BUCKET_STEP_SIZE * 10 * 60;
-    constexpr int32_t TOKEN_BUCKET_INTERVAL_TIME = 1000;
-    constexpr int64_t FILE_EVENT_ID = 0x01C000007;
     constexpr uint32_t PUBLISH_EVENT_TO_SUB_STEP_COUNT = 100;
     constexpr int64_t PUBLISH_EVENT_TO_SUB_STEP_TIME = 100;
 #ifdef SECURITY_GUARD_ENABLE_DEVICE_ID
@@ -717,18 +713,6 @@ void AcquireDataSubscribeManager::DeInitEventQueue()
     queue_ = nullptr;
     crucialQueue_ = nullptr;
 }
-void AcquireDataSubscribeManager::StartTokenBucketTask()
-{
-    auto task = [this]() {
-        while (!isStopTokenBucketTask_) {
-            if (tokenBucket_.load() < TOKEN_BUCKET_MAX_SIZE) {
-                tokenBucket_.fetch_add(TOKEN_BUCKET_STEP_SIZE);
-            }
-            ffrt::this_task::sleep_for(std::chrono::milliseconds(TOKEN_BUCKET_INTERVAL_TIME));
-        }
-    };
-    g_tokenBucketThread = ffrt::thread(task);
-}
 
 void AcquireDataSubscribeManager::StopTokenBucketTask()
 {
@@ -742,10 +726,14 @@ void AcquireDataSubscribeManager::NotifySub(sptr<IRemoteObject> obj, const Secur
 {
     auto proxy = iface_cast<IAcquireDataCallback>(obj);
     if (proxy == nullptr) {
-        SGLOGI("proxy is null");
+        SGLOGW("proxyNull eventId=%{public}" PRId64, events.eventId);
         return;
     }
-    proxy->OnNotify({events});
+    int32_t ret = proxy->OnNotify({events});
+    if (ret != SUCCESS) {
+        SGLOGW("notifyFail eventId=%{public}" PRId64, events.eventId);
+        return;
+    }
     SGLOGD("upload event to subscribe");
 }
 
@@ -783,6 +771,7 @@ void AcquireDataSubscribeManager::UploadEventToStore(const SecurityCollector::Ev
 int AcquireDataSubscribeManager::UploadEvent(const SecurityCollector::Event &event)
 {
     SGLOGD("UploadEvent eventid = %{public}" PRId64, event.eventId);
+    DataStatistics::GetInstance().IncrementRecv(event.eventId);
     SGLOGD("UploadEvent event conetnt = %{private}s", event.content.c_str());
     if (!DataFormat::CheckRiskContent(event)) {
         SGLOGE("CheckRiskContent error");
@@ -818,7 +807,8 @@ int AcquireDataSubscribeManager::BatchUploadEvent(const SecurityCollector::Event
         g_taskCount.fetch_sub(1);
     };
     if (g_taskCount.load() > UPLOAD_EVENT_TASK_MAX_COUNT) {
-        SGLOGI("subed event be discarded id is %{public}" PRId64, event.eventId);
+        SGLOGW("queueDrop eventId=%{public}" PRId64 " (batch)", event.eventId);
+        DataStatistics::GetInstance().IncrementQueueDrop(event.eventId);
         return SUCCESS;
     }
     {
@@ -835,7 +825,8 @@ int AcquireDataSubscribeManager::BatchUploadEvent(const SecurityCollector::Event
 int AcquireDataSubscribeManager::UploadEventImmediately(const SecurityCollector::Event &event)
 {
     if (g_crucialTaskCount.load() > UPLOAD_EVENT_TASK_MAX_COUNT) {
-        SGLOGI("immediately subed event be discarded id is %{public}" PRId64, event.eventId);
+        SGLOGW("queueDrop eventId=%{public}" PRId64 " (immediate)", event.eventId);
+        DataStatistics::GetInstance().IncrementQueueDrop(event.eventId);
         return SUCCESS;
     }
     g_crucialTaskCount.fetch_add(1);
@@ -931,6 +922,7 @@ void AcquireDataSubscribeManager::CollectNotifyObjs(const SecurityCollector::Eve
 
 bool AcquireDataSubscribeManager::PublishEventToSub(const SecurityCollector::Event &event)
 {
+    DataStatistics::GetInstance().IncrementPublish(event.eventId);
     static std::atomic<uint32_t> eventCount {0};
     ++eventCount;
     if (eventCount >= PUBLISH_EVENT_TO_SUB_STEP_COUNT) {
@@ -943,14 +935,6 @@ bool AcquireDataSubscribeManager::PublishEventToSub(const SecurityCollector::Eve
         return false;
     }
 
-    bool setCallingUidsSuccess = false;
-    if (eventFilter_ != nullptr) {
-        setCallingUidsSuccess = eventFilter_()->SetSubscriberUids(collectorListener_->GetExtraInfo());
-    }
-    if (setCallingUidsSuccess && tokenBucket_.load() <= 0 && event.eventId == FILE_EVENT_ID) {
-        DataStatistics::GetInstance().IncrementPublishEvents();
-        return false;
-    }
     std::vector<sptr<IRemoteObject>> notifyObjs {};
     bool flag = false;
     CollectNotifyObjs(event, config.isSticky, notifyObjs, flag);
@@ -961,9 +945,7 @@ bool AcquireDataSubscribeManager::PublishEventToSub(const SecurityCollector::Eve
             NotifySub(obj, event);
         }
     }
-    if (flag && setCallingUidsSuccess && event.eventId == FILE_EVENT_ID) {
-        tokenBucket_.fetch_sub(1);
-    }
+
     SGLOGD("publish eventid=%{public}" PRId64, event.eventId);
     for (auto iter : event.eventSubscribes) {
         SGLOGD("publish eventSubscribes =%{public}s", iter.c_str());
