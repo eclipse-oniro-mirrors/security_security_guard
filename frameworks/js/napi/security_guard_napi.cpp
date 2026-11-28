@@ -1242,8 +1242,9 @@ static void SendEventOnSecEventsChanged(const SubscriberOAWorker &subscriberOAWo
             SubscriberPtr *subscriber = subscriberOAWorkerData.subscriber;
             for (auto subscriberInstance : g_subscribers) {
                 isFound = std::any_of(subscriberInstance.second.begin(), subscriberInstance.second.end(),
-                    [subscriber](const SubscribeCBInfo *item) {
-                        return item->subscriber.get() == subscriber;
+                    [subscriber, &subscriberOAWorkerData](const SubscribeCBInfo *item) {
+                        return item->subscriber.get() == subscriber &&
+                            item->callbackRef == subscriberOAWorkerData.ref;
                     });
                 if (isFound) {
                     SGLOGI("subscriber has been found.");
