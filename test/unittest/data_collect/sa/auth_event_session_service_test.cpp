@@ -96,7 +96,7 @@ AuthEventSessionService *CreateManagedSession(const sptr<IRemoteObject> &cb)
     params.timeoutAllowFlag = 1;
     params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
     params.callback = cb;
-    manager.CreatAuthEventClient(params, sessionRemote);
+    manager.CreateAuthEventClient(params, sessionRemote);
     return static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
 }
 }
@@ -138,7 +138,7 @@ HWTEST_F(AuthEventSessionServiceTest, SubscribeNotBelongToCaller003, TestSize.Le
     params.timeoutAllowFlag = 1;
     params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
     params.callback = cb;
-    manager.CreatAuthEventClient(params, sessionRemote);
+    manager.CreateAuthEventClient(params, sessionRemote);
     auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
     ASSERT_NE(session, nullptr);
     SetupCallerAllowed();
@@ -160,6 +160,8 @@ HWTEST_F(AuthEventSessionServiceTest, SubscribeGetConfigFail004, TestSize.Level0
 }
 
 // happy path → SUCCESS
+// 修复: 默认 EventCfg 的 serviceId 为空 → L77 返回 BAD_PARAM，原断言 SUCCESS 错误。
+// 正确做法: 给 config.serviceId 设非空值，让 L77 通过、L81 SubscribeAuthEvent 成功路径被真正覆盖。
 HWTEST_F(AuthEventSessionServiceTest, SubscribeSuccess005, TestSize.Level0)
 {
     auto cb = CreateRemoteObject();
@@ -167,10 +169,136 @@ HWTEST_F(AuthEventSessionServiceTest, SubscribeSuccess005, TestSize.Level0)
     ASSERT_NE(session, nullptr);
     SetupCallerAllowed();
     EventCfg config;
+    config.serviceId = "svc_subscribe_ut";  // 非空 serviceId → L77 通过 → L81 成功
     EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(_, _))
         .WillOnce(DoAll(SetArgReferee<1>(config), Return(true)));
     ErrCode ret = session->Subscribe(1005);
     EXPECT_EQ(ret, SUCCESS);
+}
+
+// ============== Unsubscribe 补充分支 ==============
+
+// session invalid → BAD_PARAM（补 B1 分支）
+HWTEST_F(AuthEventSessionServiceTest, UnsubscribeSessionInvalid003, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto *session = CreateManagedSession(cb);
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    session->MarkInvalid();
+    ErrCode ret = session->Unsubscribe(1007);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+// not belong to caller → BAD_PARAM（补 C1 分支，pid 不匹配）
+HWTEST_F(AuthEventSessionServiceTest, UnsubscribeNotBelongToCaller004, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 99999;  // 不同 pid
+    params.callerUid = 99999;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    ErrCode ret = session->Unsubscribe(1008);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+// ============== SetAuthResult 补充分支 ==============
+
+// allowed + valid + pid 匹配 + GetEventConfig true + allowFlag=true → ALLOW（补 B2/C2/D2/E1）
+HWTEST_F(AuthEventSessionServiceTest, SetAuthResultAllowSuccess003, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto *session = CreateManagedSession(cb);
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    EventCfg config;
+    config.serviceId = "svc_setauth_ut";
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(_, _))
+        .WillOnce(DoAll(SetArgReferee<1>(config), Return(true)));
+    AuthEvent event(1009);
+    ErrCode ret = session->SetAuthResult(event, true);  // allowFlag=true → ALLOW
+    EXPECT_EQ(ret, SUCCESS);
+}
+
+// not belong to caller → BAD_PARAM（补 C1 分支）
+HWTEST_F(AuthEventSessionServiceTest, SetAuthResultNotBelongToCaller004, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 99999;  // 不同 pid
+    params.callerUid = 99999;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    AuthEvent event(1010);
+    ErrCode ret = session->SetAuthResult(event, true);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+// GetEventConfig false → BAD_PARAM（补 D1 分支）
+HWTEST_F(AuthEventSessionServiceTest, SetAuthResultGetConfigFail005, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto *session = CreateManagedSession(cb);
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(_, _))
+        .WillOnce(Return(false));
+    AuthEvent event(1011);
+    ErrCode ret = session->SetAuthResult(event, true);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+// allowFlag=false → DENY（补 E2 分支）
+HWTEST_F(AuthEventSessionServiceTest, SetAuthResultDenyFlag006, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto *session = CreateManagedSession(cb);
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    EventCfg config;
+    config.serviceId = "svc_setauth_deny_ut";
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(_, _))
+        .WillOnce(DoAll(SetArgReferee<1>(config), Return(true)));
+    AuthEvent event(1012);
+    ErrCode ret = session->SetAuthResult(event, false);  // allowFlag=false → DENY
+    EXPECT_EQ(ret, SUCCESS);
+}
+
+// ============== Destroy 补充分支 ==============
+
+// not belong to caller → BAD_PARAM（补 B1 分支）
+HWTEST_F(AuthEventSessionServiceTest, DestroyNotBelongToCaller003, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 99999;  // 不同 pid
+    params.callerUid = 99999;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    SetupCallerAllowed();
+    ErrCode ret = session->Destroy();
+    EXPECT_EQ(ret, BAD_PARAM);
 }
 
 // ============== Unsubscribe ==============

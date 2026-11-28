@@ -41,7 +41,12 @@ int32_t AuthProviderCallbackProxy::OnClientStatusChanged(const std::vector<AuthC
     }
     MessageParcel reply;
     MessageOption option(MessageOption::TF_ASYNC);
-    return Remote()->SendRequest(CMD_ON_CLIENT_STATUS_CHANGED, data, reply, option);
+    sptr<IRemoteObject> remote = Remote();
+    if (remote == nullptr) {
+        SGLOGE("remote is null");
+        return NULL_OBJECT;
+    }
+    return remote->SendRequest(CMD_ON_CLIENT_STATUS_CHANGED, data, reply, option);
 }
 } // namespace OHOS::Security::SecurityGuard
 

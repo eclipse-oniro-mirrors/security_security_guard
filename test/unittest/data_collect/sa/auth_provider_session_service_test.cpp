@@ -21,8 +21,10 @@
 #define protected public
 #include "accesstoken_kit.h"
 #include "auth_coordinator.h"
+#include "auth_event_info.h"
 #include "auth_provider_session_service.h"
 #include "data_collect_manager_service.h"
+#include "ipc_skeleton.h"
 #undef private
 #undef protected
 
@@ -102,6 +104,110 @@ HWTEST_F(AuthProviderSessionServiceTest, DestroyAfterInvalid001, TestSize.Level0
     EXPECT_FALSE(provider->IsValid());
 
     coordinator.DestroyAuthProvider(provider);
+}
+
+// ============== RequestAuthResult 补充分支 ==============
+// 入口层 AuthProviderSessionService::RequestAuthResult: IsProviderAllowed → IsValid → pid 校验 → 转发
+
+// IsProviderAllowed 失败（permission denied）→ 返回 code
+// AccessTokenKit mock 默认 TOKEN_INVALID + 无 mock VerifyAccessToken → NO_PERMISSION
+HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultNotAllowed001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    AuthProviderSessionService provider(7100, 7100, "svc_not_allowed", cb);
+    // 不设 mock → GetTokenTypeFlag 返回 TOKEN_INVALID → IsProviderAllowed 返回 NO_PERMISSION
+    AuthEventInfo event(7100, "v1", "content");
+    ErrCode ret = provider.RequestAuthResult(event, nullptr);
+    EXPECT_EQ(ret, NO_PERMISSION);
+}
+
+// IsProviderAllowed 通过 + IsValid 通过 + pid 不匹配 → BAD_PARAM
+HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultPidMismatch002, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    // 构造 pid 与测试进程不同的 provider（99999 != IPCSkeleton::GetCallingPid()）
+    AuthProviderSessionService provider(99999, 99999, "svc_pid_mismatch", cb);
+    // mock IsProviderAllowed 返回 SUCCESS
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
+    AuthEventInfo event(7101, "v1", "content");
+    ErrCode ret = provider.RequestAuthResult(event, nullptr);
+    EXPECT_EQ(ret, BAD_PARAM);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+}
+
+// IsProviderAllowed 通过 + pid 匹配 + 无订阅 client → SUCCESS（覆盖成功路径）
+HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultSuccess003, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    // CreateAuthProvider 用真实 IPCSkeleton::GetCallingPid()，保证 pid 匹配
+    int32_t ret = coordinator.CreateAuthProvider(IPCSkeleton::GetCallingPid(),
+        IPCSkeleton::GetCallingUid(), cb, "svc_req_success", providerRemote);
+    ASSERT_EQ(ret, SUCCESS);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    ASSERT_NE(provider, nullptr);
+    // mock IsProviderAllowed 返回 SUCCESS
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
+    AuthEventInfo event(7102, "v1", "content");
+    ErrCode reqRet = provider->RequestAuthResult(event, nullptr);
+    EXPECT_EQ(reqRet, SUCCESS);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+    // 等待 ffrt 异步任务完成（RequestAuthResult 内部 ffrt::submit）
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    coordinator.DestroyAuthProvider(provider);
+}
+
+// ============== Destroy 补充分支 ==============
+
+// IsProviderAllowed 失败 → 返回 code
+HWTEST_F(AuthProviderSessionServiceTest, DestroyNotAllowed001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    AuthProviderSessionService provider(7200, 7200, "svc_destroy_not_allowed", cb);
+    // 不设 mock → NO_PERMISSION
+    ErrCode ret = provider.Destroy();
+    EXPECT_EQ(ret, NO_PERMISSION);
+}
+
+// IsProviderAllowed 通过 + pid 不匹配 → BAD_PARAM
+HWTEST_F(AuthProviderSessionServiceTest, DestroyPidMismatch002, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    AuthProviderSessionService provider(99998, 99998, "svc_destroy_pid_mismatch", cb);
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
+    ErrCode ret = provider.Destroy();
+    EXPECT_EQ(ret, BAD_PARAM);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+}
+
+// IsProviderAllowed 通过 + pid 匹配 → SUCCESS（覆盖成功路径）
+HWTEST_F(AuthProviderSessionServiceTest, DestroySuccess003, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    int32_t ret = coordinator.CreateAuthProvider(IPCSkeleton::GetCallingPid(),
+        IPCSkeleton::GetCallingUid(), cb, "svc_destroy_success", providerRemote);
+    ASSERT_EQ(ret, SUCCESS);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    ASSERT_NE(provider, nullptr);
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
+    ErrCode destroyRet = provider->Destroy();
+    EXPECT_EQ(destroyRet, SUCCESS);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
 }
 
 #endif // SECURITY_GUARD_AUTH_EVENT_ENABLE

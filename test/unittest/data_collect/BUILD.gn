@@ -331,6 +331,10 @@ ohos_unittest("SecurityGuardDataCollectSaTest") {
     deps += [ "${sg_root_dir}/services/data_collect/idl:auth_provider_session_sa_stub" ]
   }
 
+  # ffrt mock: test/fuzztest/mock/ffrt/ffrt_inner.h 提供 g_forceFutureTimeout 全局开关，
+  # 让单测可确定性触发 WaitForCompletion 的 wait_for 超时分支（生产代码用真实 ffrt 无法控制）
+  include_dirs += [ "${sg_root_dir}/test/fuzztest/mock/ffrt" ]
+
   external_deps = [
     "c_utils:utils",
     "bounds_checking_function:libsec_shared",
