@@ -161,12 +161,12 @@ int32_t AuthEventSubscribeManager::SubscribeAuthEvent(AuthEventSessionService *s
         auto iter = FindSessionLocked(session);
         if (iter == sessions_.end()) {
             SGLOGE("session not found");
-            return BAD_PARAM;
+            return NOT_FOUND;
         }
         auto &eventIds = (*iter)->GetEventIds();
         if (eventIds.size() >= MAX_AUTH_EVENT_SUBSCRIBE_SIZE) {
             SGLOGE("subscribe size limited");
-            return FILTER_EXCEED_LIMIT;
+            return BAD_PARAM;
         }
         eventIds.insert(eventId);
         (*iter)->RegisterEventService(eventId, serviceId);
