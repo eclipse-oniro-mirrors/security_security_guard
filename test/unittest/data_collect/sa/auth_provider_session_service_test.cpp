@@ -36,6 +36,30 @@ using namespace OHOS::Security;
 using namespace OHOS::Security::SecurityGuard;
 
 namespace {
+// token mock 是进程级单例，跨用例共享：先清掉其他用例/测试套遗留的期望，
+// 否则本用例"未显式 mock"的调用可能命中不可预测的历史返回值
+inline void ClearTokenKitExpectations()
+{
+    testing::Mock::VerifyAndClearExpectations(
+        Security::AccessToken::AccessTokenKit::GetInterface().get());
+    testing::Mock::VerifyAndClearExpectations(
+        Security::AccessToken::TokenIdKit::GetInterface().get());
+}
+
+// 建立确定性默认行为：权限默认放行 + 默认 HAP 系统应用。
+// IsProviderAllowed(权限→系统应用) 校验入口在用例未显式 mock 时一律返回"允许"，
+// 不再依赖 gMock 零值默认(TOKEN_HAP=0/PERMISSION_GRANTED=0)或其他测试套遗留的期望。
+// 需要拒绝/特殊 token 类型的用例自行 EXPECT_CALL 覆盖。
+inline void SetTokenKitDefaultAllowed()
+{
+    ON_CALL(*Security::AccessToken::AccessTokenKit::GetInterface(), VerifyAccessToken(_, _))
+        .WillByDefault(Return(Security::AccessToken::PERMISSION_GRANTED));
+    ON_CALL(*Security::AccessToken::AccessTokenKit::GetInterface(), GetTokenTypeFlag(_))
+        .WillByDefault(Return(Security::AccessToken::TOKEN_HAP));
+    ON_CALL(*Security::AccessToken::TokenIdKit::GetInterface(), IsSystemAppByFullTokenID(_))
+        .WillByDefault(Return(true));
+}
+
 class AuthProviderSessionServiceTest : public testing::Test {
 public:
     static void SetUpTestCase() {}
@@ -48,8 +72,14 @@ public:
         for (auto &shard : coordinator.seqnumShards_) {
             shard.seqnumToCtx.clear();
         }
+        ClearTokenKitExpectations();
+        SetTokenKitDefaultAllowed();
     }
-    void TearDown() override {}
+    void TearDown() override
+    {
+        // 兜底清理本用例期望（ASSERT 提前退出时也执行），避免污染后续用例
+        ClearTokenKitExpectations();
+    }
 };
 
 sptr<MockRemoteObject> CreateRemoteObject()
@@ -89,8 +119,10 @@ HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultInvalidProvider001, Te
 
     auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
     EXPECT_NE(tokenKit, nullptr);
+    // 注意：权限门必须放行（GRANTED+NATIVE 穿过 IsProviderAllowed），才能走到后面的
+    // IsValid 失败分支；之前误用 DENIED 会在第一步就返回 NO_PERMISSION 而非 BAD_PARAM
     EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
-        .WillOnce(Return(Security::AccessToken::PERMISSION_DENIED));
+        .WillOnce(Return(Security::AccessToken::PERMISSION_GRANTED));
     EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
         .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
 
@@ -119,7 +151,7 @@ HWTEST_F(AuthProviderSessionServiceTest, DestroyAfterInvalid001, TestSize.Level0
 // 入口层 AuthProviderSessionService::RequestAuthResult: IsProviderAllowed → IsValid → pid 校验 → 转发
 
 // IsProviderAllowed 失败（permission denied）→ 返回 code
-// AccessTokenKit mock 默认 TOKEN_INVALID + 无 mock VerifyAccessToken → NO_PERMISSION
+// 显式 mock VerifyAccessToken=PERMISSION_DENIED（fixture 默认放行，用例按需覆盖）
 HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultNotAllowed001, TestSize.Level0)
 {
     auto cb = CreateRemoteObject();

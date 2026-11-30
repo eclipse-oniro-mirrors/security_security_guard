@@ -41,6 +41,31 @@ using namespace OHOS::Security::SecurityGuard;
 
 namespace {
 constexpr int32_t TEST_DEFAULT_TIMEOUT_MS = 400;
+
+// token mock 是进程级单例，跨用例共享：先清掉其他用例/测试套遗留的期望，
+// 否则本用例"未显式 mock"的调用可能命中不可预测的历史返回值
+inline void ClearTokenKitExpectations()
+{
+    testing::Mock::VerifyAndClearExpectations(
+        Security::AccessToken::AccessTokenKit::GetInterface().get());
+    testing::Mock::VerifyAndClearExpectations(
+        Security::AccessToken::TokenIdKit::GetInterface().get());
+}
+
+// 建立确定性默认行为：权限默认放行 + 默认 HAP 系统应用。
+// IsProviderAllowed(权限→系统应用)与 IsCallerAllowed(HAP 权限)两个校验入口，
+// 用例未显式 mock 时一律返回"允许"，不再依赖 gMock 零值默认(TOKEN_HAP=0/PERMISSION_GRANTED=0)
+// 或其他测试套遗留的期望。需要拒绝/特殊 token 类型的用例自行 EXPECT_CALL 覆盖。
+inline void SetTokenKitDefaultAllowed()
+{
+    ON_CALL(*Security::AccessToken::AccessTokenKit::GetInterface(), VerifyAccessToken(_, _))
+        .WillByDefault(Return(Security::AccessToken::PERMISSION_GRANTED));
+    ON_CALL(*Security::AccessToken::AccessTokenKit::GetInterface(), GetTokenTypeFlag(_))
+        .WillByDefault(Return(Security::AccessToken::TOKEN_HAP));
+    ON_CALL(*Security::AccessToken::TokenIdKit::GetInterface(), IsSystemAppByFullTokenID(_))
+        .WillByDefault(Return(true));
+}
+
 class AuthCoordinatorTest : public testing::Test {
 public:
     static void SetUpTestCase() {}
@@ -58,8 +83,19 @@ public:
         std::lock_guard<ffrt::mutex> mlock(manager.mutex_);
         manager.sessions_.clear();
         manager.authResults_.clear();
+        manager.allowedUids_.clear();
+        // token mock 单例跨用例共享：清遗留期望 + 建立确定性默认(放行)
+        ClearTokenKitExpectations();
+        SetTokenKitDefaultAllowed();
+        // ffrt mock 全局超时开关复位，避免上个用例强制 timeout 泄漏到本用例
+        ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
     }
-    void TearDown() override {}
+    void TearDown() override
+    {
+        // 兜底清理：token mock 期望 + ffrt 超时开关（ASSERT 提前退出时也执行）
+        ClearTokenKitExpectations();
+        ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
+    }
 };
 
 sptr<MockRemoteObject> CreateRemoteObject()
@@ -762,13 +798,15 @@ HWTEST_F(AuthCoordinatorTest, CollectClientInfosWithSessions001, TestSize.Level0
     params.timeoutAllowFlag = 1;
     params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
     params.callback = cb;
-    manager.CreateAuthEventClient(params, sessionRemote);
+    ASSERT_EQ(manager.CreateAuthEventClient(params, sessionRemote), SUCCESS);
     auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
     ASSERT_NE(session, nullptr);
     {
-        std::lock_guard<ffrt::mutex>(manager.mutex_);
+        // 事件注册的 serviceId 必须与 CollectClientInfos 查询一致，
+        // 否则按 serviceId 过滤时匹配不到（此前注册"svc-svc_collect_ut"却查询"svc_collect_ut"导致恒为 0）
+        std::lock_guard<ffrt::mutex> lock(manager.mutex_);
         session->GetEventIds().insert(2003);
-        session->RegisterEventService(2003, "svc-svc_collect_ut");
+        session->RegisterEventService(2003, "svc_collect_ut");
     }
     auto &coordinator = AuthCoordinator::GetInstance();
     auto infos = coordinator.CollectClientInfos("svc_collect_ut");
