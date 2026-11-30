@@ -15,11 +15,19 @@ import("//base/security/security_guard/security_guard.gni")
 import("//build/config/features.gni")
 import("//build/test.gni")
 
+config("fuzz_disable_lto") {
+  cflags = [ "-fno-lto"]
+  ldflags = [
+    "-fno-lto",
+    "-Wl,--icf=none",
+  ]
+}
+
 ohos_fuzztest("AuthCoordinatorFuzzTest") {
   module_out_path = fuzz_test_output_path
   fuzz_config_file =
       "${sg_root_dir}/test/fuzztest/data_collect/authcoordinator_fuzzer"
-
+  configs = [":fuzz_disable_lto"]
   include_dirs = [
     "${sg_root_dir}/test/fuzztest/mock/ffrt",
     "${sg_root_dir}/services/risk_classify/model_manager/include",

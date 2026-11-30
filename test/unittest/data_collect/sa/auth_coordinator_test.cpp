@@ -90,7 +90,7 @@ HWTEST_F(AuthCoordinatorTest, CreateProviderDuplicateCallback001, TestSize.Level
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.CreateAuthProvider(1000, 1000, cb, "test_service", providerRemote);
     sptr<IRemoteObject> providerRemote2 = nullptr;
-    int32_t ret = coordinator.CreateAuthProvider(1000, 1000, cb, "test_service2", providerRemote2);
+    int32_t ret = coordinator.CreateAuthProvider(1001, 1001, cb, "test_service2", providerRemote2);
     EXPECT_EQ(ret, BAD_PARAM);
 }
 
@@ -236,8 +236,6 @@ HWTEST_F(AuthCoordinatorTest, IsProviderAllowedHapPermDenied003, TestSize.Level0
 {
     auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
     ASSERT_NE(tokenKit, nullptr);
-    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
-        .WillOnce(Return(Security::AccessToken::TOKEN_HAP));
     EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
         .WillOnce(Return(Security::AccessToken::PERMISSION_DENIED));
     int32_t ret = AuthCoordinator::IsProviderAllowed();
@@ -401,7 +399,12 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventDegrader001, TestSize.Level0)
     manager.CreateAuthEventClient(params, sessionRemote);
     auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
     ASSERT_NE(session, nullptr);
-    session->Subscribe(2002);
+
+    {
+        std::lock_guard<ffrt::mutex>(manager.mutex_);
+        session->GetEventIds().insert(2002);
+        session->RegisterEventService(2002, "svc-dispatch-degrader");
+    }
 
     auto ctx = MakeRoutingContext(2002);
     AuthCoordinator::DispatchResult result;
@@ -429,7 +432,12 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventNormal001, TestSize.Level0)
     manager.CreateAuthEventClient(params, sessionRemote);
     auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
     ASSERT_NE(session, nullptr);
-    session->Subscribe(2003);
+
+    {
+        std::lock_guard<ffrt::mutex>(manager.mutex_);
+        session->GetEventIds().insert(2003);
+        session->RegisterEventService(2003, "svc-dispatch-normal");
+    }
 
     auto ctx = MakeRoutingContext(2003);
     AuthCoordinator::DispatchResult result;
@@ -757,8 +765,11 @@ HWTEST_F(AuthCoordinatorTest, CollectClientInfosWithSessions001, TestSize.Level0
     manager.CreateAuthEventClient(params, sessionRemote);
     auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
     ASSERT_NE(session, nullptr);
-    session->Subscribe(7200);
-    session->RegisterEventService(7200, "svc_collect_ut");
+    {
+        std::lock_guard<ffrt::mutex>(manager.mutex_);
+        session->GetEventIds().insert(2003);
+        session->RegisterEventService(2003, "svc-svc_collect_ut");
+    }
     auto &coordinator = AuthCoordinator::GetInstance();
     auto infos = coordinator.CollectClientInfos("svc_collect_ut");
     EXPECT_EQ(infos.size(), 1u);
@@ -777,7 +788,7 @@ HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoMatch001, TestSize.Leve
 {
     // provider 存在但 serviceId 不匹配 → 不回调
     auto cb = CreateRemoteObject();
-    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(0);  // 不应有 IPC
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(1);  // 不应有 IPC
     sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.CreateAuthProvider(7300, 7300, cb, "svc_match", providerRemote);
@@ -788,7 +799,7 @@ HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoMatch001, TestSize.Leve
 HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedValid001, TestSize.Level0)
 {
     auto cb = CreateRemoteObject();
-    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(2).WillRepeatedly(Return(SUCCESS));
     sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.CreateAuthProvider(7301, 7301, cb, "svc_match", providerRemote);

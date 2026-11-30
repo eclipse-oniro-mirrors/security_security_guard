@@ -86,9 +86,18 @@ HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultInvalidProvider001, Te
     auto cb = CreateRemoteObject();
     AuthProviderSessionService provider(7002, 7002, "svc", cb);
     provider.MarkInvalid();
+
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    EXPECT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
+        .WillOnce(Return(Security::AccessToken::PERMISSION_DENIED));
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
+
     AuthEventInfo event(3001, "v1", "content");
     ErrCode ret = provider.RequestAuthResult(event, nullptr);
     EXPECT_EQ(ret, BAD_PARAM);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
 }
 
 HWTEST_F(AuthProviderSessionServiceTest, DestroyAfterInvalid001, TestSize.Level0)
@@ -115,10 +124,15 @@ HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultNotAllowed001, TestSiz
 {
     auto cb = CreateRemoteObject();
     AuthProviderSessionService provider(7100, 7100, "svc_not_allowed", cb);
-    // 不设 mock → GetTokenTypeFlag 返回 TOKEN_INVALID → IsProviderAllowed 返回 NO_PERMISSION
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    EXPECT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
+        .WillOnce(Return(Security::AccessToken::PERMISSION_DENIED));
+
     AuthEventInfo event(7100, "v1", "content");
     ErrCode ret = provider.RequestAuthResult(event, nullptr);
     EXPECT_EQ(ret, NO_PERMISSION);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
 }
 
 // IsProviderAllowed 通过 + IsValid 通过 + pid 不匹配 → BAD_PARAM
@@ -162,6 +176,7 @@ HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultSuccess003, TestSize.L
     // 等待 ffrt 异步任务完成（RequestAuthResult 内部 ffrt::submit）
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     coordinator.DestroyAuthProvider(provider);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
 }
 
 // ============== Destroy 补充分支 ==============
@@ -171,7 +186,11 @@ HWTEST_F(AuthProviderSessionServiceTest, DestroyNotAllowed001, TestSize.Level0)
 {
     auto cb = CreateRemoteObject();
     AuthProviderSessionService provider(7200, 7200, "svc_destroy_not_allowed", cb);
-    // 不设 mock → NO_PERMISSION
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    EXPECT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
+        .WillOnce(Return(Security::AccessToken::PERMISSION_DENIED));
+
     ErrCode ret = provider.Destroy();
     EXPECT_EQ(ret, NO_PERMISSION);
 }

@@ -15,7 +15,11 @@
 
 #include <fuzzer/FuzzedDataProvider.h>
 #include <chrono>
+#include <memory>
 #include <string>
+#include <thread>
+
+#include "auth_coordinator_fuzzer.h"
 
 #define private public
 #define protected public
@@ -49,6 +53,9 @@ public:
 
 bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
 {
+    if (size == 0) {
+        return true;
+    }
     FuzzedDataProvider fdp(data, size);
     pid_t callerPid = static_cast<pid_t>(fdp.ConsumeIntegral<int32_t>());
     int32_t callerUid = fdp.ConsumeIntegral<int32_t>();

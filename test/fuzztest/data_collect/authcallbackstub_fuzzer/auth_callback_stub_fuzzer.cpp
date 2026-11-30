@@ -17,6 +17,8 @@
 #include <memory>
 #include <string>
 
+#include "auth_callback_stub_fuzzer.h"
+
 #define private public
 #define protected public
 #include "auth_client_info.h"
