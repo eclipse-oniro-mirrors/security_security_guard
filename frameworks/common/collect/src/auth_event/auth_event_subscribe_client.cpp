@@ -115,7 +115,7 @@ int32_t AuthEventSubscribeClient::CreateClient(AuthEventCallback callback,
     int32_t ret = proxy->CreateAuthEventClient(serviceCallback, static_cast<int32_t>(timeoutAllowFlag),
         sessionRemote);
     if (ret != SUCCESS || sessionRemote == nullptr) {
-        SGLOGI("CreateAuthEventClient result, ret=%{public}d", ret);
+        SGLOGE("CreateAuthEventClient result, ret=%{public}d", ret);
         return ret != SUCCESS ? ret : FAILED;
     }
     client = std::make_shared<AuthEventSubscribeClient>(ConstructTag {});
@@ -260,13 +260,13 @@ bool AuthEventSubscribeClient::SwitchSessionRemote(const sptr<IRemoteObject> &ne
 
 int32_t AuthEventSubscribeClient::Subscribe(int64_t eventId)
 {
-    SGLOGI("SetAuthResult");
+    SGLOGI("Subscribe Auth event, eventid = %{public}" PRId64, eventId);
     sptr<AuthEventSession> session {};
     {
         std::lock_guard<ffrt::mutex> lock(g_mutex_);
         if (deleted_) {
             SGLOGE("client deleted");
-            return BAD_PARAM;
+            return NULL_OBJECT;
         }
         session = iface_cast<AuthEventSession>(sessionRemote_);
     }
@@ -288,13 +288,13 @@ int32_t AuthEventSubscribeClient::Subscribe(int64_t eventId)
 
 int32_t AuthEventSubscribeClient::Unsubscribe(int64_t eventId)
 {
-    SGLOGI("Unsubscribe, eventId=%{public}" PRId64, eventId);
+    SGLOGI("Unsubscribe Auth event, eventId=%{public}" PRId64, eventId);
     sptr<AuthEventSession> session {};
     {
         std::lock_guard<ffrt::mutex> lock(g_mutex_);
         if (deleted_) {
             SGLOGE("client deleted");
-            return BAD_PARAM;
+            return SUCCESS;
         }
         session = iface_cast<AuthEventSession>(sessionRemote_);
     }
@@ -323,7 +323,7 @@ int32_t AuthEventSubscribeClient::SetAuthResult(const AuthEvent &event, bool all
         std::lock_guard<ffrt::mutex> lock(g_mutex_);
         if (deleted_) {
             SGLOGE("client deleted");
-            return BAD_PARAM;
+            return NULL_OBJECT;
         }
         session = iface_cast<AuthEventSession>(sessionRemote_);
     }

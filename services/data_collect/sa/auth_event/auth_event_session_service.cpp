@@ -53,7 +53,7 @@ AuthEventSessionService::AuthEventSessionService(pid_t callerPid, int32_t caller
 
 ErrCode AuthEventSessionService::Subscribe(int64_t eventId)
 {
-    SGLOGI("eventId=%{public}" PRId64, eventId);
+    SGLOGI("AuthEventSessionService Subscribe eventId=%{public}" PRId64, eventId);
     int32_t code = AuthEventSubscribeManager::GetInstance().IsCallerAllowed();
     if (code != SUCCESS) {
         return code;
@@ -64,7 +64,7 @@ ErrCode AuthEventSessionService::Subscribe(int64_t eventId)
     }
     if (IPCSkeleton::GetCallingPid() != pid_) {
         SGLOGE("session not belong to caller");
-        return BAD_PARAM;
+        return NOT_FOUND;
     }
     XCollie_Utils xcollie("SGIPC_AuthSessionSubscribe", XCOLLIE_FLAG);
     EventCfg config {};
@@ -83,7 +83,7 @@ ErrCode AuthEventSessionService::Subscribe(int64_t eventId)
 
 ErrCode AuthEventSessionService::Unsubscribe(int64_t eventId)
 {
-    SGLOGI("eventId=%{public}" PRId64, eventId);
+    SGLOGI("AuthEventSessionService Unsubscribe eventId=%{public}" PRId64, eventId);
     int32_t code = AuthEventSubscribeManager::GetInstance().IsCallerAllowed();
     if (code != SUCCESS) {
         return code;
@@ -102,18 +102,11 @@ ErrCode AuthEventSessionService::Unsubscribe(int64_t eventId)
 
 ErrCode AuthEventSessionService::SetAuthResult(const AuthEvent &event, bool allowFlag)
 {
-    SGLOGI("eventId=%{public}" PRId64 ", allowFlag=%{public}d, seqnum=%{public}" PRId64, event.GetEventId(),
+    SGLOGI("AuthEventSessionService SetAuthResult eventId=%{public}" PRId64 ", allowFlag=%{public}d, "
+        "seqnum=%{public}" PRId64, event.GetEventId(),
         static_cast<int32_t>(allowFlag), event.GetSeqnum());
-    int32_t code = AuthEventSubscribeManager::GetInstance().IsCallerAllowed();
-    if (code != SUCCESS) {
-        return code;
-    }
     if (!IsValid()) {
         SGLOGE("session is invalid");
-        return BAD_PARAM;
-    }
-    if (IPCSkeleton::GetCallingPid() != pid_) {
-        SGLOGE("session not belong to caller");
         return BAD_PARAM;
     }
     EventCfg config {};
