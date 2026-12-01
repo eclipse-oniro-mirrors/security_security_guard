@@ -42,6 +42,7 @@
         OHOS::Security::SecurityGuard::DataCollectManager::SecurityGuardConfigUpdate*;
         VTT?for?OHOS::Security::SecurityCollector::SecurityCollectorSubscribeInfo*;
         vtable?for?OHOS::Security::SecurityCollector::SecurityCollectorSubscribeInfo*;
+        OHOS::Security::SecurityCollector::SecurityCollectorSubscribeInfo::Unmarshalling*;
         OHOS::Security::SecurityGuard::NativeDataCollectKit::ReportSecurityInfoAsync*;
         OHOS::Security::SecurityGuard::NativeDataCollectKit::ReportSecurityInfo*;
         OHOS::Security::SecurityGuard::EventInfo::GetEventId*;
