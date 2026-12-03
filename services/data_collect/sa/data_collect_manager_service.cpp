@@ -35,6 +35,7 @@
 #include "bigdata.h"
 #ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
 #include "auth_coordinator.h"
+#include "auth_event_device_info.h"
 #include "auth_event_subscribe_manager.h"
 #endif
 #include "collector_manager.h"
@@ -171,6 +172,9 @@ void DataCollectManagerService::OnStop()
     AcquireDataSubscribeManager::GetInstance().DeInitDeviceId();
     AcquireDataSubscribeManager::GetInstance().DeInitEventQueue();
     AcquireDataSubscribeManager::GetInstance().StopTokenBucketTask();
+#ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
+    AuthEventDeviceInfo::GetInstance().DeInit();
+#endif
 }
 
 int DataCollectManagerService::Dump(int fd, const std::vector<std::u16string>& args)
