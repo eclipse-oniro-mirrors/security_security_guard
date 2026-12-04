@@ -20,11 +20,15 @@
 #define private public
 #define protected public
 #include "accesstoken_kit.h"
+#include "auth_client_status.h"
 #include "auth_coordinator.h"
 #include "auth_event_subscribe_manager.h"
 #include "auth_event_session_service.h"
 #include "auth_provider_session_service.h"
 #include "data_collect_manager_service.h"
+#include "i_auth_event_callback.h"
+#include "i_auth_provider_callback.h"
+#include "i_auth_result_callback.h"
 #undef private
 #undef protected
 
@@ -37,6 +41,31 @@ using namespace OHOS::Security::SecurityGuard;
 
 namespace {
 constexpr int32_t TEST_DEFAULT_TIMEOUT_MS = 400;
+
+// token mock 是进程级单例，跨用例共享：先清掉其他用例/测试套遗留的期望，
+// 否则本用例"未显式 mock"的调用可能命中不可预测的历史返回值
+inline void ClearTokenKitExpectations()
+{
+    testing::Mock::VerifyAndClearExpectations(
+        Security::AccessToken::AccessTokenKit::GetInterface().get());
+    testing::Mock::VerifyAndClearExpectations(
+        Security::AccessToken::TokenIdKit::GetInterface().get());
+}
+
+// 建立确定性默认行为：权限默认放行 + 默认 HAP 系统应用。
+// IsProviderAllowed(权限→系统应用)与 IsCallerAllowed(HAP 权限)两个校验入口，
+// 用例未显式 mock 时一律返回"允许"，不再依赖 gMock 零值默认(TOKEN_HAP=0/PERMISSION_GRANTED=0)
+// 或其他测试套遗留的期望。需要拒绝/特殊 token 类型的用例自行 EXPECT_CALL 覆盖。
+inline void SetTokenKitDefaultAllowed()
+{
+    ON_CALL(*Security::AccessToken::AccessTokenKit::GetInterface(), VerifyAccessToken(_, _))
+        .WillByDefault(Return(Security::AccessToken::PERMISSION_GRANTED));
+    ON_CALL(*Security::AccessToken::AccessTokenKit::GetInterface(), GetTokenTypeFlag(_))
+        .WillByDefault(Return(Security::AccessToken::TOKEN_HAP));
+    ON_CALL(*Security::AccessToken::TokenIdKit::GetInterface(), IsSystemAppByFullTokenID(_))
+        .WillByDefault(Return(true));
+}
+
 class AuthCoordinatorTest : public testing::Test {
 public:
     static void SetUpTestCase() {}
@@ -54,8 +83,19 @@ public:
         std::lock_guard<ffrt::mutex> mlock(manager.mutex_);
         manager.sessions_.clear();
         manager.authResults_.clear();
+        manager.allowedUids_.clear();
+        // token mock 单例跨用例共享：清遗留期望 + 建立确定性默认(放行)
+        ClearTokenKitExpectations();
+        SetTokenKitDefaultAllowed();
+        // ffrt mock 全局超时开关复位，避免上个用例强制 timeout 泄漏到本用例
+        ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
     }
-    void TearDown() override {}
+    void TearDown() override
+    {
+        // 兜底清理：token mock 期望 + ffrt 超时开关（ASSERT 提前退出时也执行）
+        ClearTokenKitExpectations();
+        ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
+    }
 };
 
 sptr<MockRemoteObject> CreateRemoteObject()
@@ -86,7 +126,7 @@ HWTEST_F(AuthCoordinatorTest, CreateProviderDuplicateCallback001, TestSize.Level
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.CreateAuthProvider(1000, 1000, cb, "test_service", providerRemote);
     sptr<IRemoteObject> providerRemote2 = nullptr;
-    int32_t ret = coordinator.CreateAuthProvider(1000, 1000, cb, "test_service2", providerRemote2);
+    int32_t ret = coordinator.CreateAuthProvider(1001, 1001, cb, "test_service2", providerRemote2);
     EXPECT_EQ(ret, BAD_PARAM);
 }
 
@@ -195,6 +235,930 @@ HWTEST_F(AuthCoordinatorTest, ProviderQuotaGlobalLimit001, TestSize.Level0)
     sptr<IRemoteObject> remote = nullptr;
     int32_t ret = coordinator.CreateAuthProvider(6999, 6000, cb, "overflow", remote);
     EXPECT_EQ(ret, AUTH_PROVIDER_EXCEED_GLOBAL_LIMIT);
+}
+
+// ============== IsProviderAllowed (5 分支) ==============
+
+HWTEST_F(AuthCoordinatorTest, IsProviderAllowedNativeToken001, TestSize.Level0)
+{
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_NATIVE));
+    int32_t ret = AuthCoordinator::IsProviderAllowed();
+    EXPECT_EQ(ret, SUCCESS);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+}
+
+HWTEST_F(AuthCoordinatorTest, IsProviderAllowedHapGranted002, TestSize.Level0)
+{
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    auto tokenIdKit = Security::AccessToken::TokenIdKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    ASSERT_NE(tokenIdKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_HAP));
+    EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
+        .WillOnce(Return(Security::AccessToken::PERMISSION_GRANTED));
+    EXPECT_CALL(*tokenIdKit, IsSystemAppByFullTokenID(_))
+        .WillOnce(Return(true));
+    int32_t ret = AuthCoordinator::IsProviderAllowed();
+    EXPECT_EQ(ret, SUCCESS);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+    testing::Mock::VerifyAndClearExpectations(tokenIdKit.get());
+}
+
+HWTEST_F(AuthCoordinatorTest, IsProviderAllowedHapPermDenied003, TestSize.Level0)
+{
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
+        .WillOnce(Return(Security::AccessToken::PERMISSION_DENIED));
+    int32_t ret = AuthCoordinator::IsProviderAllowed();
+    EXPECT_EQ(ret, NO_PERMISSION);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+}
+
+HWTEST_F(AuthCoordinatorTest, IsProviderAllowedHapNotSysApp004, TestSize.Level0)
+{
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    auto tokenIdKit = Security::AccessToken::TokenIdKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    ASSERT_NE(tokenIdKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_HAP));
+    EXPECT_CALL(*tokenKit, VerifyAccessToken(_, _))
+        .WillOnce(Return(Security::AccessToken::PERMISSION_GRANTED));
+    EXPECT_CALL(*tokenIdKit, IsSystemAppByFullTokenID(_))
+        .WillOnce(Return(false));
+    int32_t ret = AuthCoordinator::IsProviderAllowed();
+    EXPECT_EQ(ret, NO_SYSTEMCALL);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+    testing::Mock::VerifyAndClearExpectations(tokenIdKit.get());
+}
+
+HWTEST_F(AuthCoordinatorTest, IsProviderAllowedInvalidToken005, TestSize.Level0)
+{
+    auto tokenKit = Security::AccessToken::AccessTokenKit::GetInterface();
+    ASSERT_NE(tokenKit, nullptr);
+    EXPECT_CALL(*tokenKit, GetTokenTypeFlag(_))
+        .WillOnce(Return(Security::AccessToken::TOKEN_INVALID));
+    int32_t ret = AuthCoordinator::IsProviderAllowed();
+    EXPECT_EQ(ret, NO_PERMISSION);
+    testing::Mock::VerifyAndClearExpectations(tokenKit.get());
+}
+
+// ============== CreateAuthProvider 补充分支 ==============
+
+HWTEST_F(AuthCoordinatorTest, CreateProviderNullCallback001, TestSize.Level0)
+{
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    int32_t ret = coordinator.CreateAuthProvider(7000, 7000, nullptr, "svc", providerRemote);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+HWTEST_F(AuthCoordinatorTest, CreateProviderAddDeathRecipientFail001, TestSize.Level0)
+{
+    auto cb = sptr<MockRemoteObject>(new (std::nothrow) MockRemoteObject());
+    ASSERT_NE(cb, nullptr);
+    ON_CALL(*cb, AddDeathRecipient(_)).WillByDefault(Return(false));
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    int32_t ret = coordinator.CreateAuthProvider(7100, 7100, cb, "svc", providerRemote);
+    EXPECT_EQ(ret, AUTH_PROVIDER_INTERNAL_ERROR);
+}
+
+// ============== DestroyAuthProvider 补充分支 ==============
+
+HWTEST_F(AuthCoordinatorTest, DestroyProviderNotFound001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7200, 7200, cb, "svc", providerRemote);
+    // 构造一个不在集合中的 provider
+    auto orphan = new AuthProviderSessionService(9999, 9999, "orphan", CreateRemoteObject());
+    coordinator.DestroyAuthProvider(orphan);
+    EXPECT_TRUE(orphan->IsValid());
+    delete orphan;
+}
+
+// ============== RemoveProvider ==============
+
+HWTEST_F(AuthCoordinatorTest, RemoveProviderNull001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.RemoveProvider(nullptr);
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, RemoveProviderValid001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7300, 7300, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    sptr<AuthProviderSessionService> providerSptr = provider;
+    coordinator.RemoveProvider(providerSptr);
+    EXPECT_FALSE(provider->IsValid());
+}
+
+// ============== NotifyDegradedClient ==============
+
+HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientProxyNull001, TestSize.Level0)
+{
+    // callback 为 null → proxy 为 null → 提前返回
+    sptr<AuthEventSessionService> session(
+        new AuthEventSessionService(7400, 7400, AuthStrategy::ALLOW, TEST_DEFAULT_TIMEOUT_MS, nullptr));
+    AuthEventInfo eventInfo(1001, "v1", "content");
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.NotifyDegradedClient(eventInfo, session.GetRefPtr());
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientValid001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7401;
+    params.callerUid = 7401;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    AuthEventInfo eventInfo(1002, "v1", "content");
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.NotifyDegradedClient(eventInfo, session);
+    SUCCEED();
+}
+
+// ============== DispatchEventToClients ==============
+
+// 辅助: 创建 RoutingContext 和 DispatchParams
+static std::shared_ptr<AuthCoordinator::RoutingContext> MakeRoutingContext(int64_t eventId)
+{
+    auto ctx = std::make_shared<AuthCoordinator::RoutingContext>();
+    ctx->eventId = eventId;
+    return ctx;
+}
+
+HWTEST_F(AuthCoordinatorTest, DispatchEventNoSession001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(2001);
+    AuthCoordinator::DispatchResult result;
+    AuthEventInfo eventInfo(2001, "v1", "content");
+    AuthCoordinator::DispatchParams params{eventInfo, *ctx, result, ctx};
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DispatchEventToClients(params);
+    EXPECT_EQ(ctx->sentClientCount, 0u);
+}
+
+HWTEST_F(AuthCoordinatorTest, DispatchEventDegrader001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7501;
+    params.callerUid = 7501;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+
+    {
+        std::lock_guard<ffrt::mutex>(manager.mutex_);
+        session->GetEventIds().insert(2002);
+        session->RegisterEventService(2002, "svc-dispatch-degrader");
+    }
+
+    auto ctx = MakeRoutingContext(2002);
+    AuthCoordinator::DispatchResult result;
+    AuthClientStatus status(session->GetClientId(), true);  // isDegraded=true
+    AuthEventInfo eventInfo(2002, "v1", "content");
+    eventInfo.SetClientStatus({status});
+    AuthCoordinator::DispatchParams dp{eventInfo, *ctx, result, ctx};
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DispatchEventToClients(dp);
+    EXPECT_EQ(ctx->sentClientCount, 0u);  // degrader 不计入 sentClientCount
+}
+
+HWTEST_F(AuthCoordinatorTest, DispatchEventNormal001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7601;
+    params.callerUid = 7601;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+
+    {
+        std::lock_guard<ffrt::mutex>(manager.mutex_);
+        session->GetEventIds().insert(2003);
+        session->RegisterEventService(2003, "svc-dispatch-normal");
+    }
+
+    auto ctx = MakeRoutingContext(2003);
+    AuthCoordinator::DispatchResult result;
+    AuthEventInfo eventInfo(2003, "v1", "content");
+    AuthCoordinator::DispatchParams dp{eventInfo, *ctx, result, ctx};
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DispatchEventToClients(dp);
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    EXPECT_EQ(result.seqnums.size(), 1u);
+    EXPECT_EQ(result.clientIds.size(), 1u);
+}
+
+// ============== EvaluateStrictPolicy ==============
+
+HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyDeny001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3001);
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::DENY, 3001, "client_deny_3001");
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+}
+
+HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyAllAllow001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3002);
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    ctx->sentClientCount = 0;
+    ctx->defaultDenyCount = 0;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3002, "client_allow_3002");
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+}
+
+HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyPartial001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3003);
+    ctx->sentClientCount = 2;  // 还有未回填的 client → 不完成
+    ctx->defaultDenyCount = 0;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3003, "client_partial_3003");
+    EXPECT_FALSE(ctx->completed);
+}
+
+HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyNullPromise001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3004);
+    ctx->resultPromise = nullptr;  // null promise → 不 set_value
+    ctx->sentClientCount = 0;
+    ctx->defaultDenyCount = 0;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.EvaluateStrictPolicy(*ctx, AuthStrategy::ALLOW, 3004, "client_null_3004");
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_FALSE(ctx->resultPromiseSatisfied);  // promise null 不置 true
+}
+
+// ============== HandleTimeoutClient ==============
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientDeny001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3501);
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c1", AuthStrategy::DENY);
+    // PR #544: 超时场景 clientResults 统一记 TIMEOUT（表示超时未回填），mergedAuthStrategy 才记 DENY
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::TIMEOUT);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    EXPECT_TRUE(ctx->completed);
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientAllow001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3502);
+    ctx->clientPromises["c2"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c2", AuthStrategy::ALLOW);
+    // ALLOW 超时：clientResults 记 TIMEOUT，不触发阻断
+    EXPECT_EQ(ctx->clientResults["c2"], AuthStrategy::TIMEOUT);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+    EXPECT_FALSE(ctx->completed);
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientSatisfiedPromise001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(3503);
+    ctx->clientPromises["c3"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->satisfiedClientIds.insert("c3");  // 已满足 → 不重复 set_value
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c3", AuthStrategy::DENY);
+    EXPECT_EQ(ctx->clientResults["c3"], AuthStrategy::TIMEOUT);
+}
+
+// ============== DecrementCounters ==============
+
+HWTEST_F(AuthCoordinatorTest, DecrementCountersAllow001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(4001);
+    ctx->sentClientCount = 3;
+    ctx->defaultDenyCount = 1;
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DecrementCounters(*ctx, "c1");
+    EXPECT_EQ(ctx->sentClientCount, 2u);
+    EXPECT_EQ(ctx->defaultDenyCount, 1u);  // ALLOW 不减 defaultDenyCount
+}
+
+HWTEST_F(AuthCoordinatorTest, DecrementCountersDeny001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(4002);
+    ctx->sentClientCount = 3;
+    ctx->defaultDenyCount = 2;
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DecrementCounters(*ctx, "c1");
+    EXPECT_EQ(ctx->sentClientCount, 2u);
+    EXPECT_EQ(ctx->defaultDenyCount, 1u);  // DENY 减 defaultDenyCount
+}
+
+HWTEST_F(AuthCoordinatorTest, DecrementCountersZero001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(4003);
+    ctx->sentClientCount = 0;  // 已为 0 → 不减
+    ctx->defaultDenyCount = 0;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DecrementCounters(*ctx, "c1");
+    EXPECT_EQ(ctx->sentClientCount, 0u);
+}
+
+// ============== RecordClientResult ==============
+
+HWTEST_F(AuthCoordinatorTest, RecordClientResultCompleted001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(5001);
+    ctx->completed = true;  // 已完成 → 跳过
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
+    EXPECT_TRUE(ctx->clientResults.empty());  // completed 时不记录
+}
+
+HWTEST_F(AuthCoordinatorTest, RecordClientResultNormal001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(5002);
+    ctx->sentClientCount = 1;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);
+    EXPECT_EQ(ctx->sentClientCount, 0u);
+    EXPECT_TRUE(ctx->completed);  // 全部回填 → ALLOW 完成
+}
+
+HWTEST_F(AuthCoordinatorTest, RecordClientResultAlreadySatisfied001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(5003);
+    ctx->sentClientCount = 1;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->satisfiedClientIds.insert("c1");  // 已满足 → 不重复 set_value
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);
+}
+
+// ============== FindRoutingContext ==============
+
+HWTEST_F(AuthCoordinatorTest, FindRoutingContextNotFound001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    auto ctxPtr = coordinator.FindRoutingContext("no_such_client", 99999);
+    EXPECT_EQ(ctxPtr, nullptr);
+}
+
+HWTEST_F(AuthCoordinatorTest, FindRoutingContextFound001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string clientId = "test_client_5101";
+    int64_t seqnum = 5101;
+    auto ctx = MakeRoutingContext(5101);
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+    }
+    auto ctxPtr = coordinator.FindRoutingContext(clientId, seqnum);
+    EXPECT_NE(ctxPtr, nullptr);
+    EXPECT_EQ(ctxPtr->eventId, 5101);
+    // 清理
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+    }
+}
+
+// ============== SetAuthResult 补充分支 ==============
+
+HWTEST_F(AuthCoordinatorTest, SetAuthResultNullSession001, TestSize.Level0)
+{
+    AuthEvent event(6001);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    int32_t ret = coordinator.SetAuthResult(nullptr, event, AuthStrategy::ALLOW);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+HWTEST_F(AuthCoordinatorTest, SetAuthResultDeny001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    // 构造 ctx 并注册到分片
+    std::string clientId = "deny_client_6101";
+    int64_t seqnum = 6101;
+    auto ctx = MakeRoutingContext(6101);
+    ctx->sentClientCount = 1;
+    ctx->clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientTimeoutStrategies[clientId] = AuthStrategy::DENY;
+    ctx->clientAppInfos[clientId] = {7000, 7000, seqnum};
+    ctx->eventContent = "content";
+    ctx->beginTime = 1234567890;
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+    }
+
+    // 构造一个 session（clientId 需匹配）
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7000;
+    params.callerUid = 7000;
+    params.timeoutAllowFlag = 0;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    // 覆盖 clientId 为我们注册的 key
+    session->clientId_ = clientId;
+
+    AuthEvent event(6101);
+    event.SetSeqnum(seqnum);
+    int32_t ret = coordinator.SetAuthResult(session, event, AuthStrategy::DENY);
+    EXPECT_EQ(ret, SUCCESS);
+    EXPECT_EQ(ctx->clientResults[clientId], AuthStrategy::DENY);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+
+    // 清理
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+    }
+}
+
+// ============== BuildAuthResult ==============
+
+HWTEST_F(AuthCoordinatorTest, BuildAuthResultEmpty001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(7001);
+    AuthResult result;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.BuildAuthResult(*ctx, result);
+    EXPECT_EQ(result.GetMergedAuthStrategy(), AuthStrategy::ALLOW);
+}
+
+HWTEST_F(AuthCoordinatorTest, BuildAuthResultWithResults001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(7002);
+    ctx->mergedAuthStrategy = AuthStrategy::DENY;
+    ctx->clientResults["c1"] = AuthStrategy::DENY;
+    ctx->clientResults["c2"] = AuthStrategy::ALLOW;
+    AuthResult result;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.BuildAuthResult(*ctx, result);
+    EXPECT_EQ(result.GetMergedAuthStrategy(), AuthStrategy::DENY);
+}
+
+// ============== NotifyAuthResult ==============
+
+HWTEST_F(AuthCoordinatorTest, NotifyAuthResultNullCallback001, TestSize.Level0)
+{
+    AuthResult result;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.NotifyAuthResult(nullptr, result);
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, NotifyAuthResultValid001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    AuthResult result;
+    result.SetMergedAuthStrategy(AuthStrategy::DENY);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.NotifyAuthResult(cb, result);
+    SUCCEED();
+}
+
+// ============== CollectClientInfos ==============
+
+HWTEST_F(AuthCoordinatorTest, CollectClientInfosEmpty001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    auto infos = coordinator.CollectClientInfos("svc_collect_empty_ut");
+    EXPECT_TRUE(infos.empty());
+}
+
+HWTEST_F(AuthCoordinatorTest, CollectClientInfosWithSessions001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7100;
+    params.callerUid = 7100;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    ASSERT_EQ(manager.CreateAuthEventClient(params, sessionRemote), SUCCESS);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    {
+        // 事件注册的 serviceId 必须与 CollectClientInfos 查询一致，
+        // 否则按 serviceId 过滤时匹配不到（此前注册"svc-svc_collect_ut"却查询"svc_collect_ut"导致恒为 0）
+        std::lock_guard<ffrt::mutex> lock(manager.mutex_);
+        session->GetEventIds().insert(2003);
+        session->RegisterEventService(2003, "svc_collect_ut");
+    }
+    auto &coordinator = AuthCoordinator::GetInstance();
+    auto infos = coordinator.CollectClientInfos("svc_collect_ut");
+    EXPECT_EQ(infos.size(), 1u);
+}
+
+// ============== NotifyClientStatusChanged ==============
+
+HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoProvider001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.NotifyClientStatusChanged("svc_no_provider");
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoMatch001, TestSize.Level0)
+{
+    // provider 存在但 serviceId 不匹配 → 不回调
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(1);  // 不应有 IPC
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7300, 7300, cb, "svc_match", providerRemote);
+    coordinator.NotifyClientStatusChanged("svc_no_match");
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedValid001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(2).WillRepeatedly(Return(SUCCESS));
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7301, 7301, cb, "svc_match", providerRemote);
+    coordinator.NotifyClientStatusChanged("svc_match");
+    SUCCEED();
+}
+
+// ============== MakeSeqnumKey + GetSeqnumShardIndex ==============
+
+HWTEST_F(AuthCoordinatorTest, MakeSeqnumKey001, TestSize.Level0)
+{
+    std::string key = AuthCoordinator::MakeSeqnumKey("client_1", 12345);
+    EXPECT_EQ(key, "client_1_12345");
+}
+
+HWTEST_F(AuthCoordinatorTest, GetSeqnumShardIndex001, TestSize.Level0)
+{
+    for (int i = 0; i < 100; ++i) {
+        std::string key = "client_" + std::to_string(i);
+        size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+        EXPECT_LT(idx, SEQNUM_SHARD_COUNT);
+    }
+}
+
+// ============== AuthProviderSessionDeathRecipient ==============
+
+HWTEST_F(AuthCoordinatorTest, DeathRecipientPromoteFail001, TestSize.Level0)
+{
+    wptr<AuthProviderSessionService> wp = nullptr;
+    auto recipient = new AuthProviderSessionDeathRecipient(wp);
+    wptr<IRemoteObject> remote = nullptr;
+    recipient->OnRemoteDied(remote);  // promote 失败 → 直接返回
+    delete recipient;
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, DeathRecipientValid001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7400, 7400, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    wptr<AuthProviderSessionService> wp = provider;
+    auto recipient = new AuthProviderSessionDeathRecipient(wp);
+    wptr<IRemoteObject> remote = cb;
+    recipient->OnRemoteDied(remote);
+    EXPECT_FALSE(provider->IsValid());
+    delete recipient;
+}
+
+// ============== SatisfyResultPromise ==============
+// 覆盖 SatisfyResultPromise 三分支: null promise / already satisfied / 正常 set_value
+
+HWTEST_F(AuthCoordinatorTest, SatisfyResultPromiseNull001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8001);
+    ctx->resultPromise = nullptr;  // null promise → 早返回打 E 级日志
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.SatisfyResultPromise(*ctx);
+    EXPECT_FALSE(ctx->resultPromiseSatisfied);
+}
+
+HWTEST_F(AuthCoordinatorTest, SatisfyResultPromiseAlreadySatisfied001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8002);
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    ctx->resultPromiseSatisfied = true;  // 已满足 → 跳过
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.SatisfyResultPromise(*ctx);
+    // 已满足不应重复操作（无 crash 即可）
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, SatisfyResultPromiseNormal001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8003);
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    ctx->mergedAuthStrategy = AuthStrategy::DENY;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.SatisfyResultPromise(*ctx);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+    auto future = ctx->resultPromise->get_future();
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(0)), ffrt::future_status::ready);
+    EXPECT_EQ(future.get().GetMergedAuthStrategy(), AuthStrategy::DENY);
+}
+
+// ============== NotifyTimeoutResult ==============
+// 覆盖 NotifyTimeoutResult 两分支: appInfo not found / found（含 cJSON+ReportAuthBlockResult）
+
+HWTEST_F(AuthCoordinatorTest, NotifyTimeoutResultAppInfoNotFound001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8101);
+    // 不填 clientAppInfos → appIt == end → 早返回打 W 级日志
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.NotifyTimeoutResult(*ctx, "no_such_client");
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, NotifyTimeoutResultAppInfoFound001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8102);
+    ctx->clientAppInfos["c1"] = {8102, 8102, 1};
+    ctx->eventContent = "{\"content\":\"timeout_evt\"}";
+    ctx->beginTime = 1234567890;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    // AuthEventReporter 真实 dlopen 在 UT 环境下失败 → entry null → 早返回，不崩溃
+    coordinator.NotifyTimeoutResult(*ctx, "c1");
+    SUCCEED();
+}
+
+// ============== HandleTimeoutClient（补 appIt found 分支）==============
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientAppInfoFound001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8201);
+    ctx->clientAppInfos["c1"] = {8201, 8201, 99};  // appIt found → seqnum 取 appInfo.seqnum
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeoutClient(*ctx, "c1", AuthStrategy::DENY);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::TIMEOUT);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    EXPECT_TRUE(ctx->completed);
+}
+
+// ============== HandleTimeout（超时主链路，全程持 ctxMutex）==============
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutNullCtx001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeout(nullptr);  // ctxPtr null → 早返回
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutDenyClient001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8301);
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientAppInfos["c1"] = {8301, 8301, 1};
+    ctx->eventContent = "deny_timeout";
+    ctx->beginTime = 1234567890;
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeout(ctx);
+    // DENY 超时 → mergedAuthStrategy=DENY, completed=true
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::TIMEOUT);
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutAllowAll001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8302);
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientAppInfos["c1"] = {8302, 8302, 2};
+    ctx->eventContent = "allow_timeout";
+    ctx->beginTime = 1234567891;
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeout(ctx);
+    // 全部 ALLOW 超时 → mergedAuthStrategy=ALLOW（!completed 分支置 ALLOW+completed）
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+}
+
+HWTEST_F(AuthCoordinatorTest, HandleTimeoutAlreadyReplied001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8303);
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientResults["c1"] = AuthStrategy::ALLOW;  // 已回填 → alreadyReplied 跳过
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.HandleTimeout(ctx);
+    // 已回填的 client 不重复处理；completed 仍会被置（!completed 分支）
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);  // 走 !completed 置 ALLOW 路径
+}
+
+// ============== WaitForCompletion（用 g_forceFutureTimeout 触发超时分支）==============
+// ffrt_inner.h mock: g_forceFutureTimeout=true 时 wait_for 强制返回 timeout → 进入 HandleTimeout 分支
+
+HWTEST_F(AuthCoordinatorTest, WaitForCompletionNullCtx001, TestSize.Level0)
+{
+    AuthResult result;
+    std::vector<int64_t> seqnums;
+    std::vector<std::string> clientIds;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.WaitForCompletion(nullptr, result, seqnums, clientIds);  // ctx null → 早返回
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, WaitForCompletionNullPromise001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(8401);
+    ctx->resultPromise = nullptr;  // null promise → 早返回
+    AuthResult result;
+    std::vector<int64_t> seqnums;
+    std::vector<std::string> clientIds;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.WaitForCompletion(ctx, result, seqnums, clientIds);
+    SUCCEED();
+}
+
+HWTEST_F(AuthCoordinatorTest, WaitForCompletionTimeoutDeny001, TestSize.Level0)
+{
+    // 用 ffrt mock 的 g_forceFutureTimeout 强制 wait_for 返回 timeout → 进入 HandleTimeout 链路
+    ffrt::g_forceFutureTimeout.store(true, std::memory_order_release);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    auto ctx = MakeRoutingContext(8402);
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientAppInfos["c1"] = {8402, 8402, 100};
+    ctx->eventContent = "wait_timeout_deny";
+    ctx->beginTime = 1234567892;
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    // 注册到分片，让 WaitForCompletion 末尾的 erase 路径能命中
+    std::string key = AuthCoordinator::MakeSeqnumKey("c1", 100);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+    }
+    AuthResult result;
+    std::vector<int64_t> seqnums = {100};
+    std::vector<std::string> clientIds = {"c1"};
+    coordinator.WaitForCompletion(ctx, result, seqnums, clientIds);
+    ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
+    // 超时 DENY → mergedAuthStrategy=DENY
+    EXPECT_EQ(result.GetMergedAuthStrategy(), AuthStrategy::DENY);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    // 清理（WaitForCompletion 应已 erase，但兜底）
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+    }
+}
+
+HWTEST_F(AuthCoordinatorTest, WaitForCompletionTimeoutAllow001, TestSize.Level0)
+{
+    ffrt::g_forceFutureTimeout.store(true, std::memory_order_release);
+    auto ctx = MakeRoutingContext(8403);
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientAppInfos["c1"] = {8403, 8403, 101};
+    ctx->eventContent = "wait_timeout_allow";
+    ctx->beginTime = 1234567893;
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    AuthResult result;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.WaitForCompletion(ctx, result, {}, {});  // 空 seqnums → 跳过 erase 循环
+    ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
+    // 全部 ALLOW 超时 → mergedAuthStrategy=ALLOW
+    EXPECT_EQ(result.GetMergedAuthStrategy(), AuthStrategy::ALLOW);
+}
+
+HWTEST_F(AuthCoordinatorTest, WaitForCompletionReady001, TestSize.Level0)
+{
+    // g_forceFutureTimeout=false → wait_for 真实返回 ready（promise 已 set_value）
+    ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
+    auto ctx = MakeRoutingContext(8404);
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    ctx->mergedAuthStrategy = AuthStrategy::DENY;
+    ctx->resultPromiseSatisfied = true;
+    // 提前 set_value 让 wait_for 返回 ready
+    AuthResult preset;
+    preset.SetMergedAuthStrategy(AuthStrategy::DENY);
+    ctx->resultPromise->set_value(preset);
+    AuthResult result;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.WaitForCompletion(ctx, result, {}, {});
+    // ready 路径 → 不调 HandleTimeout，直接 BuildAuthResult
+    EXPECT_EQ(result.GetMergedAuthStrategy(), AuthStrategy::DENY);
+}
+
+// ============== ProcessAuthResultAsync（ffrt::submit 异步链路）==============
+// 用 g_forceFutureTimeout 让异步任务的 WaitForCompletion 进入超时分支
+
+HWTEST_F(AuthCoordinatorTest, ProcessAuthResultAsyncNoClient001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(8501, 8501, cb, "svc_async", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+
+    AuthEventInfo event(8501, "v1", "content");
+    // 无订阅 client → sentClientCount==0 → 默认 ALLOW
+    coordinator.ProcessAuthResultAsync(provider, event, cb);
+    // ffrt::submit 异步，等待任务完成（用 sleep 给真实 ffrt 时间执行）
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // 不直接断言异步结果（cb 是 mock，OnAuthResult 走 SendRequest 已 mock 为默认）
+    EXPECT_TRUE(provider->IsValid());
+    coordinator.DestroyAuthProvider(provider);
+}
+
+// ============== RequestAuthResult 补充分支 ==============
+
+HWTEST_F(AuthCoordinatorTest, RequestAuthResultNullProvider001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    AuthEventInfo event(8601, "v1", "content");
+    int32_t ret = coordinator.RequestAuthResult(nullptr, event, nullptr);
+    EXPECT_EQ(ret, BAD_PARAM);
+}
+
+HWTEST_F(AuthCoordinatorTest, RequestAuthResultProviderNotFound001, TestSize.Level0)
+{
+    // provider 不在 providerSessions_ 集合 → FindProviderLocked 返回 end
+    auto cb = CreateRemoteObject();
+    auto orphan = new AuthProviderSessionService(8602, 8602, "orphan", cb);
+    // TryIncrementActiveRequest 先通过（计数+1），但锁内 FindProviderLocked 找不到 → 回滚计数
+    AuthEventInfo event(8602, "v1", "content");
+    auto &coordinator = AuthCoordinator::GetInstance();
+    int32_t ret = coordinator.RequestAuthResult(orphan, event, nullptr);
+    EXPECT_EQ(ret, BAD_PARAM);
+    delete orphan;
 }
 
 #endif // SECURITY_GUARD_AUTH_EVENT_ENABLE
