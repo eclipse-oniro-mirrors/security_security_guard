@@ -372,7 +372,8 @@ bool CreateStatusTsfn(napi_env env, napi_ref callbackRef, napi_threadsafe_functi
 }
 
 // SA 回调 通过 tsfn 投递 ClientInfo 列表 到JS 主线程
-// tsfn 生命周期 由 NapiAuthProvider 管理： destroy 时 napi_tsfn_abort 丢弃队列中未执行的call
+// tsfn 生命周期 由 NapiAuthProvider 管理：destroy/finalize 时 napi_tsfn_release 排空队列，
+// 已入队事件由 CallJs 逐条消费并释放；勿改用 abort——会丢弃未消费条目且其 data 无渠道回收（泄露）
 void OnClientStatusChangedCallback(napi_threadsafe_function tsfn, const std::vector<AuthClientInfo> &clientsInfo)
 {
     if (tsfn == nullptr) {
@@ -490,6 +491,35 @@ bool ParseCreateProviderParams(napi_env env, napi_callback_info info,
     return true;
 }
 
+// 从 JS 对象解出 NapiAuthProvider：先校验对象类型，unwrap 后校验 magic，
+// 拒绝同进程其他 native 模块 wrap 的对象（跨模块类型混淆）
+// 失败时已抛 BAD_PARAM，nativeProvider 恒为 nullptr
+bool UnwrapAuthProvider(napi_env env, napi_value jsObj, NapiAuthProvider *&nativeProvider)
+{
+    nativeProvider = nullptr;
+    napi_valuetype type = napi_undefined;
+    napi_typeof(env, jsObj, &type);
+    if (type != napi_object) {
+        SGLOGE("unwrap provider fail, not an object");
+        napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
+        return false;
+    }
+    napi_unwrap(env, jsObj, reinterpret_cast<void **>(&nativeProvider));
+    if (nativeProvider == nullptr) {
+        SGLOGE("unwrap provider fail, no native data");
+        napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
+        return false;
+    }
+    if (nativeProvider->magic != NAPI_AUTH_PROVIDER_MAGIC) {
+        // native 数据不属于本模块，禁止按 NapiAuthProvider 解引用
+        SGLOGE("unwrap provider fail, magic mismatch");
+        napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
+        nativeProvider = nullptr;
+        return false;
+    }
+    return true;
+}
+
 // 解析 RequestAuthResult 入参并创建上下文
 RequestAuthResultContext *CreateAuthResultContext(napi_env env, napi_callback_info info)
 {
@@ -502,8 +532,11 @@ RequestAuthResultContext *CreateAuthResultContext(napi_env env, napi_callback_in
         return nullptr;
     }
     NapiAuthProvider *provider = nullptr;
-    napi_unwrap(env, thisVar, reinterpret_cast<void **>(&provider));
-    if (provider == nullptr || provider->provider == nullptr) {
+    // thisVar 可经 Function.prototype.call 绑定为任意对象（含其他模块的 wrapper），须鉴别后才能解引用
+    if (!UnwrapAuthProvider(env, thisVar, provider)) {
+        return nullptr;
+    }
+    if (provider->provider == nullptr) {
         napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
         return nullptr;
     }
@@ -564,6 +597,48 @@ napi_value NapiRequestAuthResult(napi_env env, napi_callback_info info)
     return CreateRequestAuthResultPromise(env, info);
 }
 
+// NapiAuthProvider 统一回收：先 DeleteProvider 注销 SA 回调（其捕获了 statusTsfn），
+// 再释放 tsfn/ref，最后释放对象本身；调用后 nativeProvider 不可再访问
+void ReleaseNapiProvider(napi_env env, NapiAuthProvider *nativeProvider)
+{
+    if (nativeProvider == nullptr) {
+        return;
+    }
+    if (nativeProvider->provider != nullptr) {
+        // 回收场景无法向 JS 抛 BusinessError，忽略错误码；DeleteProvider 内部已保证本地资源被清理
+        (void)nativeProvider->provider->DeleteProvider();
+        nativeProvider->provider = nullptr;
+    }
+    // release 排空：已入队事件仍会被 CallJs 消费并自释放，tsfn 排空后才销毁
+    if (nativeProvider->statusTsfn != nullptr) {
+        napi_release_threadsafe_function(nativeProvider->statusTsfn, napi_tsfn_release);
+        nativeProvider->statusTsfn = nullptr;
+    }
+    if (nativeProvider->callbackRef != nullptr) {
+        napi_delete_reference(env, nativeProvider->callbackRef);
+        nativeProvider->callbackRef = nullptr;
+    }
+    delete nativeProvider;
+}
+
+// 创建 JS Provider 对象并 wrap 绑定 native 数据；wrap 失败时已通过 ReleaseNapiProvider 回收
+bool WrapProviderToJsObject(napi_env env, NapiAuthProvider *nativeProvider, napi_value &jsObj)
+{
+    jsObj = NapiCreateObject(env);
+    napi_property_descriptor desc[] = {
+        DECLARE_NAPI_FUNCTION("requestAuthResult", NapiRequestAuthResult),
+    };
+    napi_define_properties(env, jsObj, sizeof(desc) / sizeof(desc[0]), desc);
+    napi_status wrapStatus = napi_wrap(env, jsObj, nativeProvider, NapiAuthProviderFinalize, nullptr, nullptr);
+    if (wrapStatus != napi_ok) {
+        SGLOGE("napi_wrap fail, status=%{public}d", static_cast<int32_t>(wrapStatus));
+        // wrap 失败时 finalize 不会被触发，需手动回收全部 native 资源
+        ReleaseNapiProvider(env, nativeProvider);
+        return false;
+    }
+    return true;
+}
+
 napi_value NapiCreateAuthProvider(napi_env env, napi_callback_info info)
 {
     napi_value argv[NAPI_CREATE_PROVIDER_ARGS_CNT] = {nullptr};
@@ -578,11 +653,11 @@ napi_value NapiCreateAuthProvider(napi_env env, napi_callback_info info)
         napi_throw(env, GenerateBusinessError(env, AUTH_PROVIDER_INTERNAL_ERROR));
         return nullptr;
     }
+    nativeProvider->magic = NAPI_AUTH_PROVIDER_MAGIC;
     nativeProvider->env = env;
     nativeProvider->callbackRef = callbackRef;
     if (!CreateStatusTsfn(env, callbackRef, nativeProvider->statusTsfn)) {
-        napi_delete_reference(env, callbackRef);
-        delete nativeProvider;
+        ReleaseNapiProvider(env, nativeProvider);
         napi_throw(env, GenerateBusinessError(env, AUTH_PROVIDER_INTERNAL_ERROR));
         return nullptr;
     }
@@ -594,24 +669,16 @@ napi_value NapiCreateAuthProvider(napi_env env, napi_callback_info info)
     std::shared_ptr<AuthProviderSubscribeClient> provider = nullptr;
     int32_t ret = SecurityGuardSdkAdaptor::CreateProvider(callback, serviceId, provider);
     if (ret != SUCCESS || provider == nullptr) {
-        if (nativeProvider->statusTsfn != nullptr) {
-            napi_release_threadsafe_function(nativeProvider->statusTsfn, napi_tsfn_abort);
-            nativeProvider->statusTsfn = nullptr;
-        }
-        if (nativeProvider->callbackRef != nullptr) {
-            napi_delete_reference(env, nativeProvider->callbackRef);
-        }
-        delete nativeProvider;
+        ReleaseNapiProvider(env, nativeProvider);
         napi_throw(env, GenerateBusinessError(env, NormalizeProviderError(ret)));
         return nullptr;
     }
     nativeProvider->provider = provider;
-    napi_value jsObj = NapiCreateObject(env);
-    napi_property_descriptor desc[] = {
-        DECLARE_NAPI_FUNCTION("requestAuthResult", NapiRequestAuthResult),
-    };
-    napi_define_properties(env, jsObj, sizeof(desc) / sizeof(desc[0]), desc);
-    napi_wrap(env, jsObj, nativeProvider, NapiAuthProviderFinalize, nullptr, nullptr);
+    napi_value jsObj = nullptr;
+    if (!WrapProviderToJsObject(env, nativeProvider, jsObj)) {
+        napi_throw(env, GenerateBusinessError(env, AUTH_PROVIDER_INTERNAL_ERROR));
+        return nullptr;
+    }
     SGLOGI("createAuthProvider success, serviceId=%{public}s", serviceId.c_str());
     return jsObj;
 }
@@ -638,24 +705,7 @@ bool ParseServiceId(napi_env env, napi_value jsVal, std::string &serviceId)
 
 void NapiAuthProviderFinalize(napi_env env, void *data, void *hint)
 {
-    auto *provider = static_cast<NapiAuthProvider *>(data);
-    if (provider == nullptr) {
-        return;
-    }
-    if (provider->provider != nullptr) {
-        // GC 场景无法抛 BusinessError，忽略错误码；DeleteProvider 内部已保证本地资源被清理
-        (void)provider->provider->DeleteProvider();
-        provider->provider = nullptr;
-    }
-    if (provider->statusTsfn != nullptr) {
-        napi_release_threadsafe_function(provider->statusTsfn, napi_tsfn_abort);
-        provider->statusTsfn = nullptr;
-    }
-    if (provider->callbackRef != nullptr) {
-        napi_delete_reference(env, provider->callbackRef);
-        provider->callbackRef = nullptr;
-    }
-    delete provider;
+    ReleaseNapiProvider(env, static_cast<NapiAuthProvider *>(data));
 }
 
 napi_value NapiDestroyAuthProvider(napi_env env, napi_callback_info info)
@@ -668,12 +718,9 @@ napi_value NapiDestroyAuthProvider(napi_env env, napi_callback_info info)
         return nullptr;
     }
     NapiAuthProvider *nativeProvider = nullptr;
-    napi_unwrap(env, argv[0], reinterpret_cast<void **>(&nativeProvider));
-    if (nativeProvider == nullptr) {
-        // 入参校验在权限校验之前：provider 为空/无效直接抛 401
-        // 与 NapiRequestAuthResult(CreateAuthResultContext) 对齐
-        SGLOGE("destroyAuthProvider provider is null");
-        napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
+    // 入参校验在权限校验之前：非对象/未 wrap/跨模块 wrapper(magic 不符)统一抛 401，
+    // 与 requestAuthResult 入口共用 UnwrapAuthProvider 鉴别
+    if (!UnwrapAuthProvider(env, argv[0], nativeProvider)) {
         return nullptr;
     }
     int32_t destroyCode = SUCCESS;
@@ -682,16 +729,25 @@ napi_value NapiDestroyAuthProvider(napi_env env, napi_callback_info info)
         destroyCode = nativeProvider->provider->DeleteProvider();
         nativeProvider->provider = nullptr;
     }
+    // release 排空：destroy 前已入队的事件会在 destroy 返回后投递一次再销毁 tsfn，数据不丢不泄
     if (nativeProvider->statusTsfn != nullptr) {
-        napi_release_threadsafe_function(nativeProvider->statusTsfn, napi_tsfn_abort);
+        napi_release_threadsafe_function(nativeProvider->statusTsfn, napi_tsfn_release);
         nativeProvider->statusTsfn = nullptr;
     }
     if (nativeProvider->callbackRef != nullptr) {
         napi_delete_reference(env, nativeProvider->callbackRef);
         nativeProvider->callbackRef = nullptr;
     }
-    // 不取回指针，不手动 delete，交给 NapiAuthProviderFinalize 在 GC 时释放
-    napi_remove_wrap(env, argv[0], nullptr);
+    // remove_wrap 摘除 wrap 后 GC 不再触发 finalize（Node-API 语义），须在此取回并释放对象本体，
+    // 否则 create/destroy 循环按调用次数线性泄露；此刻结构内资源已全部置空，
+    // tsfn 排空与 SA 回调（按值捕获 tsfn）均不引用本结构，delete 无销毁竞态
+    void *nativeData = nullptr;
+    if (napi_remove_wrap(env, argv[0], &nativeData) == napi_ok) {
+        delete static_cast<NapiAuthProvider *>(nativeData);
+    } else {
+        // 引擎异常兜底：wrap 未摘除时 finalize 仍会在 GC 时释放
+        SGLOGE("napi_remove_wrap fail, leave provider to finalize");
+    }
     if (destroyCode != SUCCESS) {
         // 权限/系统应用/内部错误经 g_errorStringMap 映射后抛出
         int32_t jsErr = NormalizeProviderError(destroyCode);

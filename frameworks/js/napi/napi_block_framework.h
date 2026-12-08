@@ -27,13 +27,18 @@ napi_value NapiDestroyAuthProvider(napi_env env, napi_callback_info info);
 
 #ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include "auth_event_info.h"
 #include "auth_provider_subscribe_client.h"
 #include "auth_result.h"
 
 namespace OHOS::Security::SecurityGuard {
+// NapiAuthProvider 首成员 magic：unwrap 后校验，防止同进程其他 native 模块
+// wrap 的对象被按本结构解引用（跨模块类型混淆）
+constexpr uint64_t NAPI_AUTH_PROVIDER_MAGIC = 0x534750524F564452ULL; // "SGPROVDR"
 struct NapiAuthProvider {
+    uint64_t magic = 0;
     std::shared_ptr<AuthProviderSubscribeClient> provider;
     napi_ref callbackRef = nullptr;
     napi_env env = nullptr;
