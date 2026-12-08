@@ -169,7 +169,13 @@ int AcquireDataSubscribeManager::InsertSubscribeRecord(int64_t eventId, const st
         if (!IsFilterInSession(clientId, filter)) {
             continue;
         }
-        InsertMute(filter, clientId);
+        int ret = InsertMute(filter, clientId);
+        if (ret != SUCCESS) {
+            // 过滤条件未成功下发到插件（如条件不支持）时同步回滚会话缓存：
+            // 否则 IsFindFlag 会按"已设置过滤"处理，而插件侧无匹配，导致该事件对本客户端被整体过滤
+            SGLOGE("apply cached filter fail, eventId=%{public}" PRId64 ", ret=%{public}d", filter.eventId, ret);
+            EraseFilterFromSession(clientId, filter);
+        }
     }
     return SUCCESS;
 }
