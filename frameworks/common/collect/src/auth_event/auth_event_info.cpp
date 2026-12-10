@@ -47,7 +47,14 @@ bool AuthEventInfo::ReadFromParcel(Parcel &parcel)
     if (!parcel.ReadString(version_)) {
         return false;
     }
+    // SA 侧不可信任客户端已完成校验（可绕过 kit 直发 IPC），字段上限在反序列化边界统一把关
+    if (version_.empty() || version_.size() > AUTH_EVENT_VERSION_MAX_LEN) {
+        return false;
+    }
     if (!parcel.ReadString(content_)) {
+        return false;
+    }
+    if (content_.empty() || content_.size() > AUTH_EVENT_CONTENT_MAX_LEN) {
         return false;
     }
     int32_t size = 0;

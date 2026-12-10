@@ -14,6 +14,7 @@
  */
 
 #include "auth_client_status.h"
+#include "security_guard_define.h"
 
 namespace OHOS::Security::SecurityGuard {
 bool AuthClientStatus::Marshalling(Parcel &parcel) const
@@ -30,6 +31,10 @@ bool AuthClientStatus::Marshalling(Parcel &parcel) const
 bool AuthClientStatus::ReadFromParcel(Parcel &parcel)
 {
     if (!parcel.ReadString(clientId_)) {
+        return false;
+    }
+    // 与 AuthEventInfo 字段校验同边界：空/超长 clientId 拒绝
+    if (clientId_.empty() || clientId_.size() > AUTH_CLIENT_ID_MAX_LEN) {
         return false;
     }
     if (!parcel.ReadBool(isDegraded_)) {

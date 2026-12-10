@@ -118,12 +118,11 @@ int32_t AuthProviderSubscribeClient::RequestAuthResult(const AuthEventInfo &even
     AuthResultCallback callback)
 {
     SGLOGI("RequestAuthResult");
-    // content 大小校验: 必须非空且不超过 10240 字节
-    const size_t CONTENT_MAX_SIZE = 10240;
+    // content 大小校验: 必须非空且不超过上限（常量与 SA 侧 ReadFromParcel 共用，勿改回局部魔法数）
     const std::string &content = event.GetContent();
-    if (content.empty() || content.size() > CONTENT_MAX_SIZE) {
+    if (content.empty() || content.size() > AUTH_EVENT_CONTENT_MAX_LEN) {
         SGLOGE("invalid content size=%{public}zu (must be in (0, %{public}zu])",
-            content.size(), CONTENT_MAX_SIZE);
+            content.size(), AUTH_EVENT_CONTENT_MAX_LEN);
         return AUTH_INVALID_PARAM;
     }
     sptr<AuthProviderSession> session {};

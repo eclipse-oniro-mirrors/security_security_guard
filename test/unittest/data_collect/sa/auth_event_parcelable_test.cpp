@@ -150,6 +150,81 @@ HWTEST_F(AuthEventParcelableTest, AuthEventInfoSizeNegative001, TestSize.Level0)
     EXPECT_EQ(nullptr, AuthEventInfo::Unmarshalling(parcel));
 }
 
+// ============== AuthEventInfo version/content 长度校验（SA 侧反序列化边界）==============
+
+HWTEST_F(AuthEventParcelableTest, AuthEventInfoContentEmpty001, TestSize.Level0)
+{
+    AuthEventInfo info(2004, "v1", "");
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(info.Marshalling(parcel));
+    // 空 content → Unmarshalling 返回 nullptr
+    EXPECT_EQ(nullptr, AuthEventInfo::Unmarshalling(parcel));
+}
+
+HWTEST_F(AuthEventParcelableTest, AuthEventInfoContentExceedLimit001, TestSize.Level0)
+{
+    AuthEventInfo info(2005, "v1", std::string(AUTH_EVENT_CONTENT_MAX_LEN + 1, 'a'));
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(info.Marshalling(parcel));
+    // content > AUTH_EVENT_CONTENT_MAX_LEN → nullptr
+    EXPECT_EQ(nullptr, AuthEventInfo::Unmarshalling(parcel));
+}
+
+HWTEST_F(AuthEventParcelableTest, AuthEventInfoVersionEmpty001, TestSize.Level0)
+{
+    AuthEventInfo info(2006, "", "content");
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(info.Marshalling(parcel));
+    // 空 version → nullptr
+    EXPECT_EQ(nullptr, AuthEventInfo::Unmarshalling(parcel));
+}
+
+HWTEST_F(AuthEventParcelableTest, AuthEventInfoVersionExceedLimit001, TestSize.Level0)
+{
+    AuthEventInfo info(2007, std::string(AUTH_EVENT_VERSION_MAX_LEN + 1, 'v'), "content");
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(info.Marshalling(parcel));
+    // version > AUTH_EVENT_VERSION_MAX_LEN → nullptr
+    EXPECT_EQ(nullptr, AuthEventInfo::Unmarshalling(parcel));
+}
+
+HWTEST_F(AuthEventParcelableTest, AuthEventInfoBoundaryLength001, TestSize.Level0)
+{
+    // 边界值：version/content/clientId 均取上限长度，应成功往返
+    AuthEventInfo info(2008, std::string(AUTH_EVENT_VERSION_MAX_LEN, 'v'),
+        std::string(AUTH_EVENT_CONTENT_MAX_LEN, 'c'));
+    std::vector<AuthClientStatus> statuses;
+    statuses.emplace_back(std::string(AUTH_CLIENT_ID_MAX_LEN, 'i'), false);
+    info.SetClientStatus(statuses);
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(info.Marshalling(parcel));
+    AuthEventInfo *result = AuthEventInfo::Unmarshalling(parcel);
+    ASSERT_NE(nullptr, result);
+    EXPECT_EQ(AUTH_EVENT_VERSION_MAX_LEN, result->GetVersion().size());
+    EXPECT_EQ(AUTH_EVENT_CONTENT_MAX_LEN, result->GetContent().size());
+    ASSERT_EQ(1, result->GetClientStatus().size());
+    EXPECT_EQ(AUTH_CLIENT_ID_MAX_LEN, result->GetClientStatus()[0].GetClientId().size());
+    delete result;
+}
+
+HWTEST_F(AuthEventParcelableTest, AuthClientStatusIdEmpty001, TestSize.Level0)
+{
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(parcel.WriteString(""));
+    ASSERT_TRUE(parcel.WriteBool(false));
+    // 空 clientId → nullptr
+    EXPECT_EQ(nullptr, AuthClientStatus::Unmarshalling(parcel));
+}
+
+HWTEST_F(AuthEventParcelableTest, AuthClientStatusIdExceedLimit001, TestSize.Level0)
+{
+    OHOS::Parcel parcel {};
+    ASSERT_TRUE(parcel.WriteString(std::string(AUTH_CLIENT_ID_MAX_LEN + 1, 'i')));
+    ASSERT_TRUE(parcel.WriteBool(false));
+    // clientId > AUTH_CLIENT_ID_MAX_LEN → nullptr
+    EXPECT_EQ(nullptr, AuthClientStatus::Unmarshalling(parcel));
+}
+
 // ============== AuthResult size 上限校验（PR #547）==============
 // auth_result.cpp 仅在 security_guard_auth_event_enable=true 时编译
 
