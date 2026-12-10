@@ -48,7 +48,6 @@ namespace OHOS::Security::SecurityGuard {
 
     // event config key
     const std::string EVENT_CFG_EVENT_ID_KEY = "eventId";
-    const std::string EVENT_CFG_EVENT_NAME_KEY = "eventName";
     const std::string EVENT_CFG_VERSION_KEY = "version";
     const std::string EVENT_CFG_EVENT_TYPE_KEY = "eventType";
     constexpr const char* EVENT_CFG_COLLECT_ON_START_KEY = "collectOnStart";
