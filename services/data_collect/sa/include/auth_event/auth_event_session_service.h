@@ -17,6 +17,7 @@
 #define SECURITY_GUARD_AUTH_EVENT_SESSION_SERVICE_H
 #ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
 
+#include <atomic>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -32,8 +33,10 @@ namespace OHOS::Security::SecurityGuard {
 // AuthEvent 会话对象：一个实例 = 一个客户端会话。
 // 由 AuthEventSubscribeManager 在 CreateAuthEventClient 时创建，经 [out] 参数把本对象的
 // 远端引用下发给客户端；客户端 SDK 持代理直调四方法，binder handle 即会话路由，
-// 全链路无 clientId。状态成员即会话状态（非查表所得）；eventIds_ 的读写统一经
-// 管理器锁进行（本类自身无锁，IsEventSubscribed 仅允许在管理器锁内调用）。
+// 全链路无 clientId。状态成员即会话状态（非查表所得）；eventIds_/eventServiceMap_ 的
+// 读写统一经管理器锁进行（本类自身无锁，IsEventSubscribed/GetEventIds/
+// GetServiceIdForEvent 仅允许在管理器锁内调用）；seqnumCounter_ 原子自增、
+// valid_ 原子读写，允许锁外访问。
 class AuthEventSessionService : public AuthEventSessionStub, public NoCopyable {
 public:
     AuthEventSessionService(pid_t callerPid, int32_t callerUid, AuthStrategy defaultTimeoutStrategy,
@@ -89,7 +92,9 @@ public:
         bundleName_ = bundleName;
     }
 
-    // per-client seqnum 递增（每个客户端接收事件数量的递增数字）
+    // per-client seqnum 递增（每个客户端接收事件数量的递增数字）。
+    // 多个 request 的分发任务（ffrt worker）可并发命中同一会话，原子自增保证不重不漏：
+    // 非原子 ++ 丢增量会导致 seqnum 重复 → 分片路由键冲突 → 结果路由进错误请求的 ctx。
     int64_t GenerateSeqnum()
     {
         return ++seqnumCounter_;
@@ -120,7 +125,8 @@ public:
         eventServiceMap_.erase(eventId);
     }
 
-    // 查询某 eventId 所属 serviceId（CollectClientInfos 按 provider serviceId 过滤时调用）。
+    // 管理器锁内调用：查询某 eventId 所属 serviceId（按 provider serviceId 过滤收集时调用，
+    // 收集逻辑已下沉到管理器锁内执行，锁外读 eventServiceMap_ 属数据竞争）。
     // 返回空串表示该 eventId 未声明 serviceId（旧配置兼容，不应出现在 auth_event 订阅链路）。
     std::string GetServiceIdForEvent(int64_t eventId) const
     {
@@ -128,15 +134,16 @@ public:
         return it != eventServiceMap_.end() ? it->second : "";
     }
 
-    // 会话有效性快速检查（权威判定以"是否在管理器会话集合中"为准）
+    // 会话有效性快速检查（权威判定以"是否在管理器会话集合中"为准）。
+    // MarkInvalid 在管理器锁内调用，分发路径存在锁外读，原子化消除数据竞争。
     bool IsValid() const
     {
-        return valid_;
+        return valid_.load();
     }
 
     void MarkInvalid()
     {
-        valid_ = false;
+        valid_.store(false);
     }
 
     void SetDeathRecipient(const sptr<IRemoteObject::DeathRecipient> &recipient)
@@ -154,13 +161,13 @@ private:
     int32_t uid_ {};
     std::string clientId_ {};
     std::string bundleName_ {};  // 调用方名缓存（创建时由 CreateAuthEventClient 按 calling token 取得）
-    int64_t seqnumCounter_ {0};  // per-client seqnum 计数器
+    std::atomic<int64_t> seqnumCounter_ {0};  // per-client seqnum 计数器（原子：分发任务并发自增）
     AuthStrategy defaultTimeoutStrategy_ {AuthStrategy::ALLOW};
     int32_t defaultTimeoutMs_ {AUTH_RESULT_TIMEOUT_MS};
     sptr<IRemoteObject> callback_ {};
     std::set<int64_t> eventIds_ {};
     std::unordered_map<int64_t, std::string> eventServiceMap_ {};  // eventId → serviceId（阻断服务提供者）
-    bool valid_ {true};
+    std::atomic<bool> valid_ {true};  // 原子：管理器锁内写、分发路径锁外读
     sptr<IRemoteObject::DeathRecipient> deathRecipient_ {};
 };
 
