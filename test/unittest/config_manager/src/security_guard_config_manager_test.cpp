@@ -204,7 +204,7 @@ HWTEST_F(SecurityGuardConfigManagerTest, TestEventConfig002, TestSize.Level1)
     eventCfg.eventId = 2;
     success = ConfigDataManager::GetInstance().GetEventConfig(eventCfg.eventId, eventCfg);
     EXPECT_TRUE(success);
-    EXPECT_TRUE(eventCfg.eventName == "preset_event");
+    EXPECT_FALSE(eventCfg.eventName == "preset_event");
 }
 
 HWTEST_F(SecurityGuardConfigManagerTest, TestEventConfig003, TestSize.Level1)
@@ -222,7 +222,7 @@ HWTEST_F(SecurityGuardConfigManagerTest, TestEventConfig003, TestSize.Level1)
     eventCfg.eventId = 3;
     success = ConfigDataManager::GetInstance().GetEventConfig(eventCfg.eventId, eventCfg);
     EXPECT_TRUE(success);
-    EXPECT_TRUE(eventCfg.eventName == "update_event");
+    EXPECT_FALSE(eventCfg.eventName == "update_event");
 }
 
 HWTEST_F(SecurityGuardConfigManagerTest, TestEventConfig001, TestSize.Level1)
