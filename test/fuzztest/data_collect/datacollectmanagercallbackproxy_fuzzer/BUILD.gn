@@ -78,7 +78,7 @@ ohos_fuzztest("DataCollectManagerCallbackProxyFuzzTest") {
     "${sg_root_dir}/services/data_collect/sa/acquire_data_subscribe_manager.cpp",
     "${sg_root_dir}/services/data_collect/sa/data_collect_manager_callback_proxy.cpp",
     "${sg_root_dir}/services/data_collect/sa/data_collect_manager_service.cpp",
-    "${sg_root_dir}/services/data_collect/sa/auth_event_device_info.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_device_info.cpp",
         "${sg_root_dir}/services/data_collect/sa/data_format.cpp",
     "${sg_root_dir}/services/data_collect/sa/security_event_query_callback_proxy.cpp",
     "${sg_root_dir}/services/data_collect/store/src/database_helper.cpp",
