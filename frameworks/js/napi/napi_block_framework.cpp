@@ -52,8 +52,6 @@ constexpr int NAPI_CREATE_PROVIDER_ARGS_CNT = 2;
 constexpr int NAPI_DESTROY_PROVIDER_ARGS_CNT = 1;
 constexpr int NAPI_REQUEST_AUTH_RESULT_ARGS_CNT = 1;
 constexpr int SERVICE_ID_MAX_LEN = 256;
-constexpr int NAPI_CONTENT_MAX_LEN = 4096;
-constexpr int NAPI_VERSION_MAX_LEN = 64;
 constexpr const char* PROVIDER_CALLBACK_NAME = "onClientStatusChanged";
 
 napi_value NapiCreateInt32(napi_env env, int32_t value)
@@ -136,7 +134,7 @@ bool ParseString(napi_env env, napi_value object, const std::string &key, std::s
     }
     size_t size = 0;
     napi_get_value_string_utf8(env, result, nullptr, 0, &size);
-    if (size >= maxLen) {
+    if (size > maxLen) {
         napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
         return false;
     }
@@ -197,7 +195,7 @@ bool ParseInt32(napi_env env, napi_value object, const std::string &key, int32_t
 bool ParseOneClientStatus(napi_env env, napi_value item, AuthClientStatus &status)
 {
     std::string clientId;
-    if (!ParseString(env, item, "clientId", clientId, SERVICE_ID_MAX_LEN)) {
+    if (!ParseString(env, item, "clientId", clientId, AUTH_CLIENT_ID_MAX_LEN)) {
         return false;
     }
     // isDegraded 为必填字段，对齐 .d.ts 定义
@@ -264,13 +262,15 @@ bool ParseAuthEventInfo(napi_env env, napi_value jsObj, AuthEventInfo &info)
         return false;
     }
     info.SetEventId(eventId);
+    // version/content/clientId 上限与 SA 侧 ReadFromParcel 共用 security_guard_define.h 常量
+    // （闭区间：等于上限受理、超上限拒绝），勿改回局部魔法数（kit 层同款收敛）
     std::string version;
-    if (!ParseString(env, jsObj, "version", version, NAPI_VERSION_MAX_LEN)) {
+    if (!ParseString(env, jsObj, "version", version, AUTH_EVENT_VERSION_MAX_LEN)) {
         return false;
     }
     info.SetVersion(version);
     std::string content;
-    if (!ParseString(env, jsObj, "content", content, NAPI_CONTENT_MAX_LEN)) {
+    if (!ParseString(env, jsObj, "content", content, AUTH_EVENT_CONTENT_MAX_LEN)) {
         return false;
     }
     info.SetContent(content);
@@ -693,7 +693,7 @@ bool ParseServiceId(napi_env env, napi_value jsVal, std::string &serviceId)
     }
     size_t size = 0;
     napi_get_value_string_utf8(env, jsVal, nullptr, 0, &size);
-    if (size >= SERVICE_ID_MAX_LEN) {
+    if (size > SERVICE_ID_MAX_LEN) {
         napi_throw(env, GenerateBusinessError(env, BAD_PARAM));
         return false;
     }

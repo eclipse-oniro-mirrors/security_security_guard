@@ -1375,4 +1375,31 @@ HWTEST_F(AuthCoordinatorTest, RequestAuthResultProviderNotFound001, TestSize.Lev
     delete orphan;
 }
 
+// 回填边界契约：SetAuthResult 的 content/metadata 守卫与 provider 链路 AUTH_EVENT_CONTENT_MAX_LEN
+// 同口径（provider content 经 PushEventsToClients 推送原样到达 client，回填守卫不得比
+// requestAuthResult 入口更严）。上限为闭区间：取上限受理、超上限拒绝。
+HWTEST_F(AuthCoordinatorTest, SetAuthResultContentBoundary001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    CreateClientParams params;
+    params.callerPid = 7170;
+    params.callerUid = 7170;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    ASSERT_EQ(manager.CreateAuthEventClient(params, sessionRemote), SUCCESS);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    constexpr int64_t boundaryEventId = 7171;
+    // 超上限（10241）：守卫拒绝
+    AuthEvent overLimit(boundaryEventId, std::string(AUTH_EVENT_CONTENT_MAX_LEN + 1, 'a'));
+    EXPECT_EQ(BAD_PARAM, manager.SetAuthResult(session, overLimit, 1));
+    // 取上限（10240，与 provider content 同口径）：受理。回填无路由 ctx 属预期
+    //（coordinator 返回 NOT_FOUND 仅打日志），守卫通过即 SUCCESS
+    AuthEvent atLimit(boundaryEventId, std::string(AUTH_EVENT_CONTENT_MAX_LEN, 'a'));
+    EXPECT_EQ(SUCCESS, manager.SetAuthResult(session, atLimit, 1));
+}
+
 #endif // SECURITY_GUARD_AUTH_EVENT_ENABLE

@@ -211,7 +211,10 @@ int32_t AuthEventSubscribeManager::SetAuthResult(AuthEventSessionService *sessio
     int32_t authStrategy)
 {
     AuthStrategy strategy = static_cast<AuthStrategy>(authStrategy);
-    if (event.GetContent().size() > MAX_AUTH_EVENT_STR_LEN || event.GetMetadata().size() > MAX_AUTH_EVENT_STR_LEN) {
+    // content/metadata 上限与 provider 链路统一（security_guard_define.h）：provider content 经
+    // PushEventsToClients 推送原样到达 client，回填守卫不得比 requestAuthResult 入口更严
+    if (event.GetContent().size() > AUTH_EVENT_CONTENT_MAX_LEN ||
+        event.GetMetadata().size() > AUTH_EVENT_CONTENT_MAX_LEN) {
         SGLOGE("content or metadata too long");
         return BAD_PARAM;
     }
@@ -307,7 +310,9 @@ void AuthEventSubscribeManager::RemoveSession(const sptr<AuthEventSessionService
 
 void AuthEventSubscribeManager::NotifyAuthEvent(const AuthEvent &event)
 {
-    if (event.GetContent().size() > MAX_AUTH_EVENT_STR_LEN || event.GetMetadata().size() > MAX_AUTH_EVENT_STR_LEN) {
+    // 同 SetAuthResult：content/metadata 上限与 provider 链路统一（AUTH_EVENT_CONTENT_MAX_LEN）
+    if (event.GetContent().size() > AUTH_EVENT_CONTENT_MAX_LEN ||
+        event.GetMetadata().size() > AUTH_EVENT_CONTENT_MAX_LEN) {
         SGLOGE("content or metadata too long, discard event");
         return;
     }

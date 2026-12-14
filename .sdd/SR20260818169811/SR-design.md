@@ -188,8 +188,8 @@ graph TB
 | :------- | :--- | :--- | :--- | :--- | :----- | :--------------------- | :------- | :--------- | :--- |
 | eventId | message(AuthEvent) | int64 | 是 | 否 | 0 | 无 | 阻断事件 ID | 内部 | 1010100 |
 | seqnum | message(AuthEvent) | int64 | 是 | 否 | 0 | 无 | per-client 路由键，SA 生成 | 内部 | 168 |
-| content | message(AuthEvent) | string | 是 | 是 | "" | ≤4096（订阅侧校验上限，auth_event_subscribe_manager.cpp:208-211 对回填侧） | 事件内容 JSON | 敏感 | `{"pkg":"com.x"}` |
-| metadata | message(AuthEvent) | string | 是 | 是 | "" | 无 | SA 留空，由消费方填充 | 内部 | "" |
+| content | message(AuthEvent) | string | 是 | 是 | "" | ≤10240（订阅/回填守卫与 provider 链路 AUTH_EVENT_CONTENT_MAX_LEN 统一口径：provider content 经推送原样到达 client，回填守卫不得更严） | 事件内容 JSON | 敏感 | `{"pkg":"com.x"}` |
+| metadata | message(AuthEvent) | string | 是 | 是 | "" | ≤10240（回填守卫与 content 同口径） | SA 留空，由消费方填充 | 内部 | "" |
 | **status** | message(AuthEvent) | **int32** | **是** | **否** | **0** | **枚举：0=正常、1=降级，其余取值预留（未定义值按正常处理）** | **0=正常阻断事件（需 400ms 内回填）；1=降级阻断事件（仅通知，不参与聚合回填）** | **公开** | **1** |
 
 #### 4.1.3 响应/输出契约

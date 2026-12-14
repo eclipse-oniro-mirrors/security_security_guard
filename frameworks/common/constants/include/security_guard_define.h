@@ -85,7 +85,8 @@ const size_t MAX_API_INSTACNE_SIZE = 1000;
 const size_t MAX_AUTH_CLIENT_SIZE = 16;
 
 // AuthEventInfo/AuthClientStatus 字段上限：SA 侧 ReadFromParcel 反序列化边界与
-// kit/NAPI 层校验共用同一组常量。content 对齐 kit 层契约，version/clientId 对齐 NAPI 层
+// kit/NAPI 层校验共用同一组常量；订阅/回填链路（AuthEvent content/metadata）守卫同口径。
+// 边界为闭区间：长度等于上限受理、超上限拒绝（provider content 会经推送+回填往返，各层不得更严）
 const size_t AUTH_EVENT_CONTENT_MAX_LEN = 10240;
 const size_t AUTH_EVENT_VERSION_MAX_LEN = 64;
 const size_t AUTH_CLIENT_ID_MAX_LEN = 256;
