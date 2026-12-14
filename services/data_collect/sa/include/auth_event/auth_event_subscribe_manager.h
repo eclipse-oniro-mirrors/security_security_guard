@@ -35,8 +35,6 @@ namespace OHOS::Security::SecurityGuard {
 // 客户端配额：一个进程最多 2 个客户端，一个设备最多 16 个客户端
 constexpr size_t MAX_AUTH_EVENT_CLIENT_SIZE_ONE_PROCESS = 2;
 constexpr size_t MAX_AUTH_EVENT_CLIENT_SIZE = 16;
-// AuthEvent 字符串字段长度上限，超限返回 BAD_PARAM
-constexpr size_t MAX_AUTH_EVENT_STR_LEN = 4096;
 // 单会话订阅 eventId 数量与结果状态表容量上限，超限返回 FILTER_EXCEED_LIMIT
 constexpr size_t MAX_AUTH_EVENT_SUBSCRIBE_SIZE = 1024;
 constexpr size_t MAX_AUTH_EVENT_RESULT_SIZE = 1024;

@@ -58,8 +58,8 @@
 
 - 创建会话：使用者调 `AuthEventSubscribeClient::CreatClient(callback, client)` → SDK 构造本地回调 service（`AuthEventCallbackService` 包 `std::function`）→ 现取 SA 3524 proxy 调 `CreatAuthEventClient(cb, session)` → 服务端依次执行：双轨校验 → 回调判空（`NULL_OBJECT`）→ 同 cb 重复创建检查（`BAD_PARAM`）→ 配额检查（该 callerPid 名下会话数 <2 且会话总数 <16）→ 创建 `AuthEventSessionService` 并登记会话集合（含 per-session DeathRecipient，失败回滚）→ session 远端引用经 `[out]` 回传。SDK 保存 session 代理。
 - 订阅：`client->Subscribe(eventId)` → session 代理调 `Subscribe(eventId)`（服务端 session stub 方法）→ 双轨校验 → **事件配置校验**（`ConfigDataManager::GetEventConfig` 未命中 → `BAD_PARAM`，对齐 CollectorStart 范式）→ **serviceId 必填校验**（PR #534：命中后校验 `config.serviceId` 非空，空则 `BAD_PARAM`）→ 会话已销毁检查（`BAD_PARAM`）→ pid 归属校验（`BAD_PARAM`）→ `SubscribeAuthEvent(session, eventId, config.serviceId)`（PR #534：管理器锁内同时 insert `eventIds_` 和 `RegisterEventService(eventId, serviceId)`，同步维护 `eventServiceMap_`）→ 异步 `NotifyClientStatusChanged`。
-- 分发（预留源触发）：内部生产者调 `AuthEventSubscribeManager::NotifyAuthEvent(event)` → 入口长度守卫（>4096 丢弃）→ 锁内快照命中会话（eventId 已订阅的 callback 列表）→ 锁外逐客户端推送 `OnAuthEvent(event)`（TF_ASYNC，事件本体，不携带 allowFlag）。
-- 结果回填：订阅者完成决策后调 `client->SetAuthResult(event, allowFlag)` → session 代理调 `SetAuthResult(event, allowFlag)` → 服务端双轨校验 → 会话已销毁检查（`BAD_PARAM`）→ pid 归属校验（`BAD_PARAM`）→ content/metadata 长度校验（>4096 → `BAD_PARAM`）→ 记录结果状态表（eventId → allowFlag，覆盖更新，新键受 1024 上限）→ allowFlag=false 时锁外 HA 打点 AUTH_BLOCK_RESULT → `SUCCESS`。
+- 分发（预留源触发）：内部生产者调 `AuthEventSubscribeManager::NotifyAuthEvent(event)` → 入口长度守卫（>10240 丢弃，与 provider 链路 AUTH_EVENT_CONTENT_MAX_LEN 统一口径）→ 锁内快照命中会话（eventId 已订阅的 callback 列表）→ 锁外逐客户端推送 `OnAuthEvent(event)`（TF_ASYNC，事件本体，不携带 allowFlag）。
+- 结果回填：订阅者完成决策后调 `client->SetAuthResult(event, allowFlag)` → session 代理调 `SetAuthResult(event, allowFlag)` → 服务端双轨校验 → 会话已销毁检查（`BAD_PARAM`）→ pid 归属校验（`BAD_PARAM`）→ content/metadata 长度校验（>10240 → `BAD_PARAM`，与 provider 链路统一口径）→ 记录结果状态表（eventId → allowFlag，覆盖更新，新键受 1024 上限）→ allowFlag=false 时锁外 HA 打点 AUTH_BLOCK_RESULT → `SUCCESS`。
 - 退订：`client->Unsubscribe(eventId)` → session 代理调 `Unsubscribe(eventId)` → 服务端双轨校验 → 会话已销毁检查 → pid 归属校验 → 从会话 `eventIds_` 集合移除并 `UnregisterEventService(eventId)`（PR #534：同步清理 `eventServiceMap_`，未订阅的 eventId 幂等返回 SUCCESS；不做配置校验：配置运行中可被移除）→ 异步 `NotifyClientStatusChanged`。
 - **provider 状态通知（只回调变更 serviceId 对应的 provider，PR #543）**：`NotifyClientStatusChanged(serviceId)` → 锁内只收集 serviceId 匹配的有效 provider callback（无匹配则直接 return，不发空 IPC）→ `CollectClientInfos(serviceId)` 收集订阅该 serviceId 的**全量** client 列表（非增量，遍历所有 session 按 serviceId 匹配）→ 只对匹配的 provider 回调 `OnClientStatusChanged(clientInfos)`，其他 provider 不受影响。调用方传入变更的 serviceId：Subscribe/Unsubscribe 传变更 eventId 的 serviceId；Destroy/RemoveSession 传该 client 订阅过的所有 serviceId（逐个通知）；CreateAuthProvider 传新 provider 的 serviceId（只通知自己）；DestroyAuthProvider/RemoveProvider 不通知任何 provider。
 - 销毁：`client->DeleteClient()`（或最后一个 shared_ptr 释放触发 Deleter）→ SDK 排空在途 OnAuthEvent → session 代理调 `Destroy()` → 服务端双轨校验 → pid 归属校验 → manager 会话集合移除 + 会话置无效（重复 Destroy 幂等返回 SUCCESS；销毁后再调其他方法 → `BAD_PARAM`）→ 锁外 RemoveDeathRecipient。
@@ -179,7 +179,7 @@ void Destroy();
 - `bool IsUidAllowed(int32_t uid) const;` — uid 白名单查询
 - 会话集合：`std::set<sptr<AuthEventSessionService>> sessions_`；结果状态表：`map<int64_t, bool> authResults_`；ffrt::mutex 保护（会话数上限 16，临界区均为短内存操作，有意不分段锁）；临界区内禁止任何外部调用（binder 死亡通知注册/注销、IPC 推送、HA 打点），一律"锁内快照、锁外执行"（对齐 `acquire_data_subscribe_manager.cpp:1122-1128` 锁纪律）；
 - 配额常量（置于管理器头文件）：`MAX_AUTH_EVENT_CLIENT_SIZE = 16`（设备全局）、`MAX_AUTH_EVENT_CLIENT_SIZE_ONE_PROCESS = 2`（单进程）；检查逻辑对齐 `IsExceedLimited`（`acquire_data_subscribe_manager.cpp:1132-1166`）：按 callerPid 统计该 pid 名下会话数 ≥2 → `CLIENT_EXCEED_PROCESS_LIMIT`；会话集合总数 ≥16 → `CLIENT_EXCEED_GLOBAL_LIMIT`；
-- 常量：字符串 `MAX_AUTH_EVENT_STR_LEN=4096`、集合 `MAX_AUTH_EVENT_SUBSCRIBE_SIZE / MAX_AUTH_EVENT_RESULT_SIZE=1024`。
+- 常量：字符串上限复用共享常量 `AUTH_EVENT_CONTENT_MAX_LEN=10240`（原 `MAX_AUTH_EVENT_STR_LEN=4096` 已删除，订阅/回填与 provider 链路统一口径）、集合 `MAX_AUTH_EVENT_SUBSCRIBE_SIZE / MAX_AUTH_EVENT_RESULT_SIZE=1024`。
 - ~~超时跟踪表 / CheckAuthResultTimeout / AUTH_RESULT_TIMEOUT_MS~~ — v9 删除（超时属另一需求）。
 
 **协调者 `AuthCoordinator`**（`services/data_collect/sa/include/auth_event/auth_coordinator.h` + `services/data_collect/sa/auth_event/auth_coordinator.cpp`，单例，NoCopyable）——provider 侧会话管理与状态通知（PR #534 serviceId 过滤增强）：
@@ -257,7 +257,7 @@ void Destroy();
 
 | # | 场景 | 错误码 | 说明 |
 |---|---|---|---|
-| R1 | content 或 metadata 长度 >4096 | `BAD_PARAM` | 不可信输入处理 |
+| R1 | content 或 metadata 长度 >10240（与 provider 链路 AUTH_EVENT_CONTENT_MAX_LEN 统一口径） | `BAD_PARAM` | 不可信输入处理 |
 | R2 | 会话已销毁 | `BAD_PARAM` | |
 | R3 | 调用 pid ≠ 会话 pid | `BAD_PARAM` | |
 | R4 | 结果表新键且容量 >1024 | `FILTER_EXCEED_LIMIT=1006` | 覆盖更新已有键不检查 |

@@ -489,7 +489,7 @@ HWTEST_F(AuthEventSubscribeManagerTest, SetAuthResultTooLong002, TestSize.Level0
     auto &manager = AuthEventSubscribeManager::GetInstance();
     auto *session = CreateManagedSession(9503, 9503 + 100, AuthStrategy::ALLOW, CreateRemoteObject());
     ASSERT_NE(nullptr, session);
-    std::string tooLong(MAX_AUTH_EVENT_STR_LEN + 1, 'a');
+    std::string tooLong(AUTH_EVENT_CONTENT_MAX_LEN + 1, 'a');
     AuthEvent longContent(3002, tooLong, "");
     EXPECT_EQ(manager.SetAuthResult(session, longContent, AuthStrategy::ALLOW), BAD_PARAM);
     AuthEvent longMetadata(3003, "", tooLong);
