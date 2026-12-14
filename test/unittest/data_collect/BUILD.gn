@@ -264,7 +264,10 @@ ohos_unittest("SecurityGuardDataCollectSaTest") {
     "SECURITY_GUARD_CONFIG_UPDATE_TRUST_LIST_SOURCE = \"${security_guard_config_update_trust_list_source}\"",
     "SECURITY_GUARD_COLLECTOR_CFG_SOURCE = \"${security_guard_collector_cfg_source}\"",
     "SECURITY_GUARD_EVENT_FILTER_PATH = \"${security_guard_event_filter_path}\"",
-    "SECURITY_GUARD_EVENT_WRAPPER_PATH = \"${security_guard_event_wrapper_path}\"",
+    # fuzz 目标同款处理（见 test/fuzztest/data_collect/authcoordinator_fuzzer/BUILD.gn）：
+    # 覆盖为不存在的 so，dlopen 必失败，reporter 确定性走 entry==null 早退分支，
+    # 单测行为不依赖环境（整机上真实 wrapper so 存在也不受影响）
+    "SECURITY_GUARD_EVENT_WRAPPER_PATH = \"/system/lib/libsg_event_wrapper_ut_disabled.so\"",
   ]
   sources = [
     "${sg_root_dir}/frameworks/common/collect/src/security_event_filter.cpp",
