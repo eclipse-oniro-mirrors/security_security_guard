@@ -23,6 +23,7 @@
 
 #include "auth_event_callback_proxy.h"
 #include "auth_coordinator.h"
+#include "auth_event_device_info.h"
 #include "i_auth_event_callback.h"
 #include "security_guard_define.h"
 #include "security_guard_log.h"
@@ -149,6 +150,8 @@ int32_t AuthEventSubscribeManager::CreateAuthEventClient(const CreateClientParam
     }
     session->SetDeathRecipient(recipient);
     sessionRemote = session;
+    // 订阅入口刷新 userId/deviceId 缓存，推送路径只读缓存不查询
+    AuthEventDeviceInfo::GetInstance().Init();
     SGLOGI("create auth event client, pid=%{public}d", static_cast<int32_t>(params.callerPid));
     return SUCCESS;
 }
@@ -171,6 +174,8 @@ int32_t AuthEventSubscribeManager::SubscribeAuthEvent(AuthEventSessionService *s
         eventIds.insert(eventId);
         (*iter)->RegisterEventService(eventId, serviceId);
     }
+    // 订阅入口刷新 userId/deviceId 缓存，推送路径只读缓存不查询
+    AuthEventDeviceInfo::GetInstance().Init();
     // 异步通知该 serviceId 对应的 provider，上报订阅该 serviceId 的全量 client 列表
     ffrt::submit([serviceId]() { AuthCoordinator::GetInstance().NotifyClientStatusChanged(serviceId); });
     SGLOGI("subscribe auth event, eventId=%{public}" PRId64 ", serviceId=%{public}s", eventId, serviceId.c_str());

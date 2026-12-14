@@ -39,10 +39,18 @@ public:
     std::string GetContent() const { return content_; };
     std::string GetMetadata() const { return metadata_; };
     int32_t GetStatus() const { return status_; };
+    int32_t GetUserId() const { return userId_; };
+    std::string GetDeviceId() const { return deviceId_; };
+    std::string GetVersion() const { return version_; };
+    std::string GetDate() const { return date_; };
     void SetSeqnum(int64_t seqnum) { seqnum_ = seqnum; };
     void SetContent(const std::string &content) { content_ = content; };
     void SetMetadata(const std::string &metadata) { metadata_ = metadata; };
     void SetStatus(int32_t status) { status_ = status; };
+    void SetUserId(int32_t userId) { userId_ = userId; };
+    void SetDeviceId(const std::string &deviceId) { deviceId_ = deviceId; };
+    void SetVersion(const std::string &version) { version_ = version; };
+    void SetDate(const std::string &date) { date_ = date; };
     bool Marshalling(Parcel& parcel) const override;
     bool ReadFromParcel(Parcel &parcel);
     static AuthEvent* Unmarshalling(Parcel& parcel);
@@ -53,6 +61,10 @@ private:
     std::string content_ {};
     std::string metadata_ {};
     int32_t status_ = 0;
+    int32_t userId_ = -1;
+    std::string deviceId_ {};
+    std::string version_ {};
+    std::string date_ {};
 };
 } // namespace OHOS::Security::SecurityGuard
 

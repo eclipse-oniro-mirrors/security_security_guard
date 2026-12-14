@@ -3,7 +3,6 @@
         {
           "eventId":"0x10000100",
           "oldEventId": "1011015001",
-          "eventName":"account",
           "version":0,
           "eventType":0,
           "dataSensitivityLevel":1,
@@ -17,7 +16,6 @@
         {
           "eventId":"0x12003000",
           "oldEventId": "1011015014",
-          "eventName":"cert",
           "version":0,
           "eventType":0,
           "dataSensitivityLevel":1,
@@ -30,7 +28,6 @@
         },
         {
           "eventId":"0xAB000004",
-          "eventName":"config update",
           "version":0,
           "eventType":0,
           "dataSensitivityLevel":1,

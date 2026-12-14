@@ -14,6 +14,8 @@
  */
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -100,6 +102,20 @@ public:
         // 兜底清理：token mock 期望 + ffrt 超时开关（ASSERT 提前退出时也执行）
         ClearTokenKitExpectations();
         ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
+        // 单例集合持有 sptr（含 mock 远端对象）：在本用例内清空，使 mock 于当前用例析构。
+        // gMock 仅在 mock 析构时校验期望；若留到下一用例 SetUp 清空才析构，期望校验
+        // 延迟一个用例执行、失败归因错位（或拖到进程退出被泄漏检查吞掉）。
+        // 与 SetUp 的清理互为冗余，双保险（析构无副作用，SetUp 本就要清）。
+        {
+            auto &coordinator = AuthCoordinator::GetInstance();
+            std::lock_guard<ffrt::mutex> lock(coordinator.mutex_);
+            coordinator.providerSessions_.clear();
+        }
+        {
+            auto &manager = AuthEventSubscribeManager::GetInstance();
+            std::lock_guard<ffrt::mutex> mlock(manager.mutex_);
+            manager.sessions_.clear();
+        }
     }
 };
 
@@ -160,8 +176,17 @@ HWTEST_F(AuthCoordinatorTest, DestroyProvider001, TestSize.Level0)
 
 HWTEST_F(AuthCoordinatorTest, DestroyProviderInvalid001, TestSize.Level0)
 {
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.DestroyAuthProvider(nullptr);
+    coordinator.CreateAuthProvider(3010, 3010, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    coordinator.DestroyAuthProvider(nullptr);  // null 入参应是无害早退
+    EXPECT_TRUE(provider->IsValid());  // 既有会话不受影响
+    {
+        std::lock_guard<ffrt::mutex> lock(coordinator.mutex_);
+        EXPECT_EQ(1u, coordinator.providerSessions_.size());
+    }
 }
 
 HWTEST_F(AuthCoordinatorTest, RequestAuthResultNoClient001, TestSize.Level0)
@@ -353,9 +378,17 @@ HWTEST_F(AuthCoordinatorTest, DestroyProviderNotFound001, TestSize.Level0)
 
 HWTEST_F(AuthCoordinatorTest, RemoveProviderNull001, TestSize.Level0)
 {
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.RemoveProvider(nullptr);
-    SUCCEED();
+    coordinator.CreateAuthProvider(3040, 3040, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    coordinator.RemoveProvider(nullptr);  // null 入参应是无害早退
+    EXPECT_TRUE(provider->IsValid());
+    {
+        std::lock_guard<ffrt::mutex> lock(coordinator.mutex_);
+        EXPECT_EQ(1u, coordinator.providerSessions_.size());
+    }
 }
 
 HWTEST_F(AuthCoordinatorTest, RemoveProviderValid001, TestSize.Level0)
@@ -380,7 +413,8 @@ HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientProxyNull001, TestSize.Level0)
     AuthEventInfo eventInfo(1001, "v1", "content");
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.NotifyDegradedClient(eventInfo, session.GetRefPtr());
-    SUCCEED();
+    // seqnum 在投递前生成：投递失败也会消耗一个（pins 现实现顺序），下一个应为 2
+    EXPECT_EQ(2, session->GenerateSeqnum());
 }
 
 HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientValid001, TestSize.Level0)
@@ -401,7 +435,8 @@ HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientValid001, TestSize.Level0)
     AuthEventInfo eventInfo(1002, "v1", "content");
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.NotifyDegradedClient(eventInfo, session);
-    SUCCEED();
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());  // 本用例内同步校验:投递确实发生
+    EXPECT_EQ(2, session->GenerateSeqnum());  // seqnum 在投递前生成，下一个应为 2
 }
 
 // ============== DispatchEventToClients ==============
@@ -768,8 +803,12 @@ HWTEST_F(AuthCoordinatorTest, NotifyAuthResultNullCallback001, TestSize.Level0)
 {
     AuthResult result;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.NotifyAuthResult(nullptr, result);
-    SUCCEED();
+    coordinator.NotifyAuthResult(nullptr, result);  // null 早退，无 IPC
+    // null 调用不破坏后续有效投递：同 mock 上恰一次 SendRequest（本用例内同步校验）
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(1).WillOnce(Return(SUCCESS));
+    coordinator.NotifyAuthResult(cb, result);
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());
 }
 
 HWTEST_F(AuthCoordinatorTest, NotifyAuthResultValid001, TestSize.Level0)
@@ -921,32 +960,41 @@ HWTEST_F(AuthCoordinatorTest, GenerateSeqnumConcurrent001, TestSize.Level0)
 
 HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoProvider001, TestSize.Level0)
 {
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(0);  // 无 provider 注册，全链路无 IPC
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.NotifyClientStatusChanged("svc_no_provider");
-    SUCCEED();
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());
 }
 
 HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedNoMatch001, TestSize.Level0)
 {
     // provider 存在但 serviceId 不匹配 → 不回调
     auto cb = CreateRemoteObject();
-    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(1);  // 不应有 IPC
     sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
+    // CreateAuthProvider 末尾会对匹配 provider 下发一次当前订阅列表，先单独消费掉该调用
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
     coordinator.CreateAuthProvider(7300, 7300, cb, "svc_match", providerRemote);
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(0);  // 此后 serviceId 不匹配的通知不应有任何 IPC
     coordinator.NotifyClientStatusChanged("svc_no_match");
-    SUCCEED();
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());  // 本用例内同步校验
 }
 
 HWTEST_F(AuthCoordinatorTest, NotifyClientStatusChangedValid001, TestSize.Level0)
 {
     auto cb = CreateRemoteObject();
-    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(2).WillRepeatedly(Return(SUCCESS));
     sptr<IRemoteObject> providerRemote = nullptr;
     auto &coordinator = AuthCoordinator::GetInstance();
+    // 先单独消费 CreateAuthProvider 末尾的下发调用
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
     coordinator.CreateAuthProvider(7301, 7301, cb, "svc_match", providerRemote);
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());
+    // 每次状态变更对每个匹配 provider 恰好一次 IPC（精确计数，不含创建期调用）
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(1).WillOnce(Return(SUCCESS));
     coordinator.NotifyClientStatusChanged("svc_match");
-    SUCCEED();
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());
 }
 
 // ============== MakeSeqnumKey + GetSeqnumShardIndex ==============
@@ -970,12 +1018,22 @@ HWTEST_F(AuthCoordinatorTest, GetSeqnumShardIndex001, TestSize.Level0)
 
 HWTEST_F(AuthCoordinatorTest, DeathRecipientPromoteFail001, TestSize.Level0)
 {
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7410, 7410, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
     wptr<AuthProviderSessionService> wp = nullptr;
     auto recipient = new AuthProviderSessionDeathRecipient(wp);
     wptr<IRemoteObject> remote = nullptr;
     recipient->OnRemoteDied(remote);  // promote 失败 → 直接返回
+    // 无法提升的弱引用不应误清任何会话
+    EXPECT_TRUE(provider->IsValid());
+    {
+        std::lock_guard<ffrt::mutex> lock(coordinator.mutex_);
+        EXPECT_EQ(1u, coordinator.providerSessions_.size());
+    }
     delete recipient;
-    SUCCEED();
 }
 
 HWTEST_F(AuthCoordinatorTest, DeathRecipientValid001, TestSize.Level0)
@@ -1009,11 +1067,18 @@ HWTEST_F(AuthCoordinatorTest, SatisfyResultPromiseAlreadySatisfied001, TestSize.
 {
     auto ctx = MakeRoutingContext(8002);
     ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    AuthResult preset;
+    preset.SetMergedAuthStrategy(AuthStrategy::DENY);
+    ctx->resultPromise->set_value(preset);  // 预置已完成
     ctx->resultPromiseSatisfied = true;  // 已满足 → 跳过
+    ctx->mergedAuthStrategy = AuthStrategy::ALLOW;  // 若防重失效，原值会被改写为 ALLOW
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.SatisfyResultPromise(*ctx);
-    // 已满足不应重复操作（无 crash 即可）
-    SUCCEED();
+    // 防重失效时二次 set_value 会抛 future_error 或覆盖原值，两种情况本用例都会失败
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+    auto future = ctx->resultPromise->get_future();
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(0)), ffrt::future_status::ready);
+    EXPECT_EQ(future.get().GetMergedAuthStrategy(), AuthStrategy::DENY);  // 原值未被二次覆盖
 }
 
 HWTEST_F(AuthCoordinatorTest, SatisfyResultPromiseNormal001, TestSize.Level0)
@@ -1037,7 +1102,10 @@ HWTEST_F(AuthCoordinatorTest, NotifyTimeoutResultAppInfoNotFound001, TestSize.Le
     auto ctx = MakeRoutingContext(8101);
     // 不填 clientAppInfos → appIt == end → 早返回打 W 级日志
     auto &coordinator = AuthCoordinator::GetInstance();
+    EXPECT_EQ(0u, ctx->clientAppInfos.count("no_such_client"));  // 前置锚定：该 client 确无 appInfo
     coordinator.NotifyTimeoutResult(*ctx, "no_such_client");
+    // 分支终态：仅日志，无其他可观察副作用（reporter 在 UT 环境 dlopen 失败为 no-op，
+    // 该前置由 auth_event_reporter_test 的 dlopen 断言锚定）
     SUCCEED();
 }
 
@@ -1048,6 +1116,7 @@ HWTEST_F(AuthCoordinatorTest, NotifyTimeoutResultAppInfoFound001, TestSize.Level
     ctx->eventContent = "{\"content\":\"timeout_evt\"}";
     ctx->beginTime = 1234567890;
     auto &coordinator = AuthCoordinator::GetInstance();
+    EXPECT_EQ(1u, ctx->clientAppInfos.count("c1"));  // 前置锚定：appInfo 命中，进入 cJSON 组装+上报分支
     // AuthEventReporter 真实 dlopen 在 UT 环境下失败 → entry null → 早返回，不崩溃
     coordinator.NotifyTimeoutResult(*ctx, "c1");
     SUCCEED();
@@ -1071,9 +1140,14 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientAppInfoFound001, TestSize.Level
 
 HWTEST_F(AuthCoordinatorTest, HandleTimeoutNullCtx001, TestSize.Level0)
 {
+    // 预置一个本会被超时处置的无关 ctx：null 调用不应处理它
+    auto ctx = MakeRoutingContext(8300);
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.HandleTimeout(nullptr);  // ctxPtr null → 早返回
-    SUCCEED();
+    EXPECT_FALSE(ctx->completed);
+    EXPECT_TRUE(ctx->clientResults.empty());
 }
 
 HWTEST_F(AuthCoordinatorTest, HandleTimeoutDenyClient001, TestSize.Level0)
@@ -1130,24 +1204,44 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutAlreadyReplied001, TestSize.Level0)
 
 HWTEST_F(AuthCoordinatorTest, WaitForCompletionNullCtx001, TestSize.Level0)
 {
-    AuthResult result;
-    std::vector<int64_t> seqnums;
-    std::vector<std::string> clientIds;
+    // 预注册分片路由项：null ctx 早退发生在 erase 之前，路由表不应被误删
     auto &coordinator = AuthCoordinator::GetInstance();
+    std::string key = AuthCoordinator::MakeSeqnumKey("c1", 1);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    auto keep = MakeRoutingContext(8405);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = keep;
+    }
+    AuthResult result;
+    std::vector<int64_t> seqnums = {1};
+    std::vector<std::string> clientIds = {"c1"};
     coordinator.WaitForCompletion(nullptr, result, seqnums, clientIds);  // ctx null → 早返回
-    SUCCEED();
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        EXPECT_EQ(1u, coordinator.seqnumShards_[idx].seqnumToCtx.count(key));  // 路由表项保留
+    }
 }
 
 HWTEST_F(AuthCoordinatorTest, WaitForCompletionNullPromise001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(8401);
-    ctx->resultPromise = nullptr;  // null promise → 早返回
-    AuthResult result;
-    std::vector<int64_t> seqnums;
-    std::vector<std::string> clientIds;
+    ctx->resultPromise = nullptr;  // null promise → 早返回（同 null ctx：早退于 erase）
     auto &coordinator = AuthCoordinator::GetInstance();
+    std::string key = AuthCoordinator::MakeSeqnumKey("c2", 2);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+    }
+    AuthResult result;
+    std::vector<int64_t> seqnums = {2};
+    std::vector<std::string> clientIds = {"c2"};
     coordinator.WaitForCompletion(ctx, result, seqnums, clientIds);
-    SUCCEED();
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        EXPECT_EQ(1u, coordinator.seqnumShards_[idx].seqnumToCtx.count(key));  // 路由表项保留
+    }
 }
 
 HWTEST_F(AuthCoordinatorTest, WaitForCompletionTimeoutDeny001, TestSize.Level0)
@@ -1232,12 +1326,28 @@ HWTEST_F(AuthCoordinatorTest, ProcessAuthResultAsyncNoClient001, TestSize.Level0
     coordinator.CreateAuthProvider(8501, 8501, cb, "svc_async", providerRemote);
     auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
 
+    // 无订阅 client → sentClientCount==0 → 默认 ALLOW，经 NotifyAuthResult 投递给 resultCallback。
+    // 用条件变量等异步链完成，替代固定 sleep（既不 flaky 又把“结果确实投递”变成确定性断言）
+    std::mutex doneMtx;
+    std::condition_variable doneCv;
+    bool done = false;
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _))
+        .WillOnce(Invoke([&doneMtx, &doneCv, &done](uint32_t, MessageParcel &, MessageParcel &,
+            MessageOption &) {
+            {
+                std::lock_guard<std::mutex> lk(doneMtx);
+                done = true;
+            }
+            doneCv.notify_all();
+            return SUCCESS;
+        }));
     AuthEventInfo event(8501, "v1", "content");
-    // 无订阅 client → sentClientCount==0 → 默认 ALLOW
     coordinator.ProcessAuthResultAsync(provider, event, cb);
-    // ffrt::submit 异步，等待任务完成（用 sleep 给真实 ffrt 时间执行）
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    // 不直接断言异步结果（cb 是 mock，OnAuthResult 走 SendRequest 已 mock 为默认）
+    {
+        std::unique_lock<std::mutex> lk(doneMtx);
+        EXPECT_TRUE(doneCv.wait_for(lk, std::chrono::seconds(2), [&done] { return done; }));
+    }
+    testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());  // 本用例内同步校验：恰一次投递
     EXPECT_TRUE(provider->IsValid());
     coordinator.DestroyAuthProvider(provider);
 }

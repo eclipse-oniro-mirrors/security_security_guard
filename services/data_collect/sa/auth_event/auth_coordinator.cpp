@@ -25,6 +25,7 @@
 #include "cJSON.h"
 
 #include "accesstoken_kit.h"
+#include "auth_event_device_info.h"
 #include "auth_event_reporter.h"
 #include "auth_event_subscribe_manager.h"
 #include "auth_provider_callback_proxy.h"
@@ -35,6 +36,7 @@
 #include "ipc_skeleton.h"
 #include "security_guard_define.h"
 #include "security_guard_log.h"
+#include "security_guard_utils.h"
 #include "tokenid_kit.h"
 #include "ffrt_inner.h"
 
@@ -231,6 +233,12 @@ void AuthCoordinator::NotifyDegradedClient(const AuthEventInfo &eventInfo, AuthE
     AuthEvent event(eventInfo.GetEventId(), eventInfo.GetContent());
     event.SetSeqnum(seqnum);
     event.SetStatus(static_cast<int32_t>(AuthEventStatus::DEGRADED));
+    // userId/deviceId 由本模块 AuthEventDeviceInfo 获取，version 由 Provider 经 AuthEventInfo 传入，
+    // date 为推送时本地生成的事件时间（yyyyMMddHHmmSS，与通知类事件同格式）
+    event.SetVersion(eventInfo.GetVersion());
+    event.SetUserId(AuthEventDeviceInfo::GetInstance().GetUserId());
+    event.SetDeviceId(AuthEventDeviceInfo::GetInstance().GetDeviceId());
+    event.SetDate(SecurityGuardUtils::GetDate());
     auto proxy = iface_cast<IAuthEventCallback>(session->GetCallback());
     if (proxy == nullptr) {
         SGLOGE("degraded client callback proxy is null, eventId=%{public}" PRId64 ", clientId=%{public}s"
@@ -288,6 +296,11 @@ void AuthCoordinator::PushEventsToClients(const AuthEventInfo &eventInfo,
 {
     SGLOGI("push events to clients, eventId=%{public}" PRId64 ", count=%{public}zu",
         eventInfo.GetEventId(), targets.size());
+    // userId/deviceId 由本模块 AuthEventDeviceInfo 获取，version 由 Provider 经 AuthEventInfo 传入，
+    // date 为推送时本地生成的事件时间（yyyyMMddHHmmSS，与通知类事件同格式），本请求所有事件共用
+    int32_t userId = AuthEventDeviceInfo::GetInstance().GetUserId();
+    std::string deviceId = AuthEventDeviceInfo::GetInstance().GetDeviceId();
+    std::string date = SecurityGuardUtils::GetDate();
     size_t pushFailed = 0;
     for (size_t i = 0; i < targets.size() && i < result.seqnums.size() && i < result.clientIds.size(); ++i) {
         // 正常阻断事件保持 status 默认 0（AuthEventStatus::NORMAL），仅降级路径 NotifyDegradedClient 打标
@@ -295,6 +308,10 @@ void AuthCoordinator::PushEventsToClients(const AuthEventInfo &eventInfo,
         int64_t seqnum = result.seqnums[i];
         const std::string &clientId = result.clientIds[i];
         event.SetSeqnum(seqnum);
+        event.SetVersion(eventInfo.GetVersion());
+        event.SetUserId(userId);
+        event.SetDeviceId(deviceId);
+        event.SetDate(date);
         auto proxy = iface_cast<IAuthEventCallback>(targets[i].first);
         if (proxy == nullptr) {
             pushFailed++;

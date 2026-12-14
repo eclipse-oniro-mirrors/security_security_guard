@@ -160,7 +160,6 @@ void to_json(json &jsonObj, const EventCfg &eventCfg)
 {
     jsonObj = json {
         { EVENT_CFG_EVENT_ID_KEY, std::to_string(eventCfg.eventId) },
-        { EVENT_CFG_EVENT_NAME_KEY, eventCfg.eventName },
         { EVENT_CFG_VERSION_KEY, eventCfg.version },
         { EVENT_CFG_EVENT_TYPE_KEY, eventCfg.eventType },
         { EVENT_CFG_DATA_SENSITIVITY_LEVEL_KEY, eventCfg.dataSensitivityLevel },
@@ -194,7 +193,6 @@ void from_json(const json &jsonObj, EventCfg &eventCfg)
         value = 0;
     }
     eventCfg.oldEventId = value;
-    JsonCfg::Unmarshal(eventCfg.eventName, jsonObj, EVENT_CFG_EVENT_NAME_KEY);
     JsonCfg::Unmarshal(eventCfg.version, jsonObj, EVENT_CFG_VERSION_KEY);
     JsonCfg::Unmarshal(eventCfg.eventType, jsonObj, EVENT_CFG_EVENT_TYPE_KEY);
     JsonCfg::Unmarshal(eventCfg.collectOnStart, jsonObj, EVENT_CFG_COLLECT_ON_START_KEY);

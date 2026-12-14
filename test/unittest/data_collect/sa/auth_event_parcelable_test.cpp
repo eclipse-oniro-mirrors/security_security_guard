@@ -43,6 +43,10 @@ HWTEST_F(AuthEventParcelableTest, AuthEventMarshalling001, TestSize.Level0)
     EXPECT_STREQ("{\"action\":\"block\"}", result->GetContent().c_str());
     EXPECT_STREQ("{\"scene\":\"kernel\"}", result->GetMetadata().c_str());
     EXPECT_EQ(static_cast<int32_t>(AuthEventStatus::NORMAL), result->GetStatus());
+    EXPECT_EQ(-1, result->GetUserId());
+    EXPECT_TRUE(result->GetDeviceId().empty());
+    EXPECT_TRUE(result->GetVersion().empty());
+    EXPECT_TRUE(result->GetDate().empty());
     delete result;
 }
 
@@ -57,6 +61,10 @@ HWTEST_F(AuthEventParcelableTest, AuthEventMarshalling002, TestSize.Level0)
     EXPECT_TRUE(result->GetContent().empty());
     EXPECT_TRUE(result->GetMetadata().empty());
     EXPECT_EQ(static_cast<int32_t>(AuthEventStatus::NORMAL), result->GetStatus());
+    EXPECT_EQ(-1, result->GetUserId());
+    EXPECT_TRUE(result->GetDeviceId().empty());
+    EXPECT_TRUE(result->GetVersion().empty());
+    EXPECT_TRUE(result->GetDate().empty());
     delete result;
 }
 
@@ -65,6 +73,10 @@ HWTEST_F(AuthEventParcelableTest, AuthEventMarshalling003, TestSize.Level0)
     AuthEvent event(1002L, "{\"action\":\"block\"}", "{\"scene\":\"kernel\"}");
     event.SetSeqnum(2002L);
     event.SetStatus(static_cast<int32_t>(AuthEventStatus::DEGRADED));
+    event.SetUserId(100);
+    event.SetDeviceId("device-ut-001");
+    event.SetVersion("v1");
+    event.SetDate("20260101120000");
     OHOS::Parcel parcel {};
     ASSERT_TRUE(event.Marshalling(parcel));
     AuthEvent *result = AuthEvent::Unmarshalling(parcel);
@@ -74,6 +86,10 @@ HWTEST_F(AuthEventParcelableTest, AuthEventMarshalling003, TestSize.Level0)
     EXPECT_STREQ("{\"action\":\"block\"}", result->GetContent().c_str());
     EXPECT_STREQ("{\"scene\":\"kernel\"}", result->GetMetadata().c_str());
     EXPECT_EQ(static_cast<int32_t>(AuthEventStatus::DEGRADED), result->GetStatus());
+    EXPECT_EQ(100, result->GetUserId());
+    EXPECT_STREQ("device-ut-001", result->GetDeviceId().c_str());
+    EXPECT_STREQ("v1", result->GetVersion().c_str());
+    EXPECT_STREQ("20260101120000", result->GetDate().c_str());
     delete result;
 }
 
@@ -81,6 +97,10 @@ HWTEST_F(AuthEventParcelableTest, AuthEventMarshalling004, TestSize.Level0)
 {
     AuthEvent event(1003L, "{\"action\":\"block\"}", "{\"scene\":\"kernel\"}");
     event.SetStatus(static_cast<int32_t>(AuthEventStatus::DEGRADED));
+    event.SetUserId(100);
+    event.SetDeviceId("device-ut-002");
+    event.SetVersion("v2");
+    event.SetDate("20260101120001");
     OHOS::Parcel parcel {};
     ASSERT_TRUE(event.Marshalling(parcel));
     int64_t eventId = 0;
@@ -88,16 +108,28 @@ HWTEST_F(AuthEventParcelableTest, AuthEventMarshalling004, TestSize.Level0)
     std::string content;
     std::string metadata;
     int32_t status = static_cast<int32_t>(AuthEventStatus::NORMAL);
+    int32_t userId = -1;
+    std::string deviceId;
+    std::string version;
+    std::string date;
     ASSERT_TRUE(parcel.ReadInt64(eventId));
     ASSERT_TRUE(parcel.ReadInt64(seqnum));
     ASSERT_TRUE(parcel.ReadString(content));
     ASSERT_TRUE(parcel.ReadString(metadata));
     ASSERT_TRUE(parcel.ReadInt32(status));
+    ASSERT_TRUE(parcel.ReadInt32(userId));
+    ASSERT_TRUE(parcel.ReadString(deviceId));
+    ASSERT_TRUE(parcel.ReadString(version));
+    ASSERT_TRUE(parcel.ReadString(date));
     EXPECT_EQ(1003L, eventId);
     EXPECT_EQ(0L, seqnum);
     EXPECT_STREQ("{\"action\":\"block\"}", content.c_str());
     EXPECT_STREQ("{\"scene\":\"kernel\"}", metadata.c_str());
     EXPECT_EQ(static_cast<int32_t>(AuthEventStatus::DEGRADED), status);
+    EXPECT_EQ(100, userId);
+    EXPECT_STREQ("device-ut-002", deviceId.c_str());
+    EXPECT_STREQ("v2", version.c_str());
+    EXPECT_STREQ("20260101120001", date.c_str());
     EXPECT_FALSE(parcel.ReadInt32(status));
 }
 
