@@ -1094,6 +1094,36 @@ HWTEST_F(SecurityGuardDataCollectSaNewTest, InsertSubscribeMute_EventFilterFail_
     mgr.DestoryClient("auditGroup", "mute_insert_fail_client");
 }
 
+HWTEST_F(SecurityGuardDataCollectSaNewTest, InsertSubscribeRecord_CachedFilterApplyFail_Test, TestSize.Level0)
+{
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig).WillRepeatedly(Return(true));
+    auto &mgr = AcquireDataSubscribeManager::GetInstance();
+    sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
+    const std::string clientId = "cached_filter_fail_client";
+    mgr.DestoryClient("auditGroup", clientId);
+    int32_t ret = mgr.CreatClient("auditGroup", clientId, obj);
+    EXPECT_EQ(ret, SUCCESS);
+    // 事件未订阅时下发过滤条件：仅缓存，返回 SUCCESS
+    EventMuteFilter filter{};
+    filter.eventId = 2002;
+    filter.type = 1;
+    filter.isInclude = true;
+    ret = mgr.InsertSubscribeMute(filter, clientId);
+    EXPECT_EQ(ret, SUCCESS);
+    EXPECT_FALSE(mgr.sessionsMap_[clientId]->eventFilters[2002].empty());
+    // 再订阅：插件下发失败（eventFilter_ 为空），订阅成功但缓存过滤条件须回滚
+    mgr.eventFilter_ = nullptr;
+    ret = mgr.InsertSubscribeRecord(2002, clientId);
+    EXPECT_EQ(ret, SUCCESS);
+    EXPECT_TRUE(mgr.sessionsMap_[clientId]->eventFilters.find(2002) ==
+        mgr.sessionsMap_[clientId]->eventFilters.end());
+    // 过滤条件已回滚：无过滤时事件不应被整体过滤
+    std::set<std::string> eventSubscribes {};
+    EXPECT_TRUE(mgr.IsFindFlag(eventSubscribes, 2002, clientId));
+    mgr.RemoveSubscribeRecord(2002, clientId);
+    mgr.DestoryClient("auditGroup", clientId);
+}
+
 HWTEST_F(SecurityGuardDataCollectSaNewTest, RemoveSubscribeRecord_ClientNotFound_Test, TestSize.Level0)
 {
     int32_t ret = AcquireDataSubscribeManager::GetInstance().RemoveSubscribeRecord(999, "mute_insert_fail_client");
