@@ -89,6 +89,7 @@ ohos_shared_library("sg_collect_service") {
     defines += [ "SECURITY_GUARD_AUTH_EVENT_ENABLE" ]
     sources += [
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_callback_proxy.cpp",
+      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_device_info.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_reporter.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_session_service.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_subscribe_manager.cpp",

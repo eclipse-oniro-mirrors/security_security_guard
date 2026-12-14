@@ -33,6 +33,18 @@ bool AuthEvent::Marshalling(Parcel& parcel) const
     if (!parcel.WriteInt32(status_)) {
         return false;
     }
+    if (!parcel.WriteInt32(userId_)) {
+        return false;
+    }
+    if (!parcel.WriteString(deviceId_)) {
+        return false;
+    }
+    if (!parcel.WriteString(version_)) {
+        return false;
+    }
+    if (!parcel.WriteString(date_)) {
+        return false;
+    }
     return true;
 }
 
@@ -51,6 +63,18 @@ bool AuthEvent::ReadFromParcel(Parcel &parcel)
         return false;
     }
     if (!parcel.ReadInt32(status_)) {
+        return false;
+    }
+    if (!parcel.ReadInt32(userId_)) {
+        return false;
+    }
+    if (!parcel.ReadString(deviceId_)) {
+        return false;
+    }
+    if (!parcel.ReadString(version_)) {
+        return false;
+    }
+    if (!parcel.ReadString(date_)) {
         return false;
     }
     return true;

@@ -75,6 +75,7 @@ ohos_fuzztest("AcquireDataSubscribeManagerFuzzTest") {
     "${sg_root_dir}/services/collector_manager/src/lib_loader.cpp",
     "${sg_root_dir}/frameworks/common/collector/src/security_event_ruler.cpp",
     "${sg_root_dir}/services/data_collect/sa/acquire_data_callback_proxy.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_device_info.cpp",
     "${sg_root_dir}/services/data_collect/sa/acquire_data_subscribe_manager.cpp",
     "${sg_root_dir}/services/data_collect/sa/data_collect_manager_callback_proxy.cpp",
     "${sg_root_dir}/services/data_collect/sa/data_collect_manager_service.cpp",
@@ -141,5 +142,6 @@ ohos_fuzztest("AcquireDataSubscribeManagerFuzzTest") {
   }
   if (security_guard_enable_device_id) {
     defines += [ "SECURITY_GUARD_ENABLE_DEVICE_ID" ]
+    external_deps += [ "device_manager:devicemanagersdk" ]
   }
 }
