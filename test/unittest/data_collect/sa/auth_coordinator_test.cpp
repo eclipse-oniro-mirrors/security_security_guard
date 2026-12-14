@@ -13,8 +13,12 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <set>
+#include <thread>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -851,6 +855,105 @@ HWTEST_F(AuthCoordinatorTest, CollectClientInfosWithSessions001, TestSize.Level0
     auto &coordinator = AuthCoordinator::GetInstance();
     auto infos = coordinator.CollectClientInfos("svc_collect_ut");
     EXPECT_EQ(infos.size(), 1u);
+}
+
+// 并发冒烟: 一线程循环收集、另一线程持管理器锁增删订阅（对应生产并发模型：
+// 订阅变更与状态收集并发执行）。修复前收集方锁外遍历会话的 eventIds_/eventServiceMap_，
+// 与持锁增删构成数据竞争；修复后收集整体在管理器锁内完成，并发下不崩且不变量稳定。
+HWTEST_F(AuthCoordinatorTest, CollectClientInfosConcurrentWithSubscribe001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    CreateClientParams params;
+    params.callerPid = 7150;
+    params.callerUid = 7150;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    ASSERT_EQ(manager.CreateAuthEventClient(params, sessionRemote), SUCCESS);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    constexpr int64_t baseEventId = 7151;
+    constexpr int64_t toggleEventId = 7152;
+    {
+        std::lock_guard<ffrt::mutex> lock(manager.mutex_);
+        session->GetEventIds().insert(baseEventId);
+        session->RegisterEventService(baseEventId, "svc_race_ut");
+        session->RegisterEventService(toggleEventId, "svc_race_ut");
+    }
+    auto &coordinator = AuthCoordinator::GetInstance();
+    // gtest 断言非线程安全：worker 内只记录不变量破坏计数，join 后统一断言
+    std::atomic<bool> stop {false};
+    std::atomic<int> invariantBroken {0};
+    std::thread collector([&coordinator, &stop, &invariantBroken]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            auto infos = coordinator.CollectClientInfos("svc_race_ut");
+            // 不变量：该 serviceId 至多一个 client、其至多订阅两个事件（base + toggle）
+            if (infos.size() > 1 || (infos.size() == 1 && infos[0].GetSubscribedEvents().size() > 2)) {
+                invariantBroken.fetch_add(1);
+            }
+        }
+    });
+    // 变更线程与生产同语义：对 eventIds_ 的增删均持管理器锁
+    for (int i = 0; i < 2000; ++i) {
+        std::lock_guard<ffrt::mutex> lock(manager.mutex_);
+        if (i % 2 == 0) {
+            session->GetEventIds().insert(toggleEventId);
+        } else {
+            session->GetEventIds().erase(toggleEventId);
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    collector.join();
+    EXPECT_EQ(0, invariantBroken.load());
+    // 静默期（无并发变更）后收集结果稳定：仅剩 base 事件
+    auto infos = coordinator.CollectClientInfos("svc_race_ut");
+    ASSERT_EQ(1U, infos.size());
+    EXPECT_EQ(1U, infos[0].GetSubscribedEvents().size());
+}
+
+// 并发自增不重不漏: 多线程对同一会话 GenerateSeqnum，全量结果应恰为 1..N*M 无重复。
+// 修复前非原子 ++ 在争用下丢增量 → seqnum 重复 → 分片路由键冲突 → 结果路由进错误请求；
+// atomic 化后此断言确定性成立。
+HWTEST_F(AuthCoordinatorTest, GenerateSeqnumConcurrent001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    CreateClientParams params;
+    params.callerPid = 7160;
+    params.callerUid = 7160;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    ASSERT_EQ(manager.CreateAuthEventClient(params, sessionRemote), SUCCESS);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+
+    constexpr int threadCount = 4;
+    constexpr int incrementsPerThread = 5000;
+    std::vector<std::vector<int64_t>> results(threadCount);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threadCount; ++t) {
+        // 每线程只写自己的 results[t]，无共享容器竞争
+        workers.emplace_back([session, &results, t]() {
+            for (int i = 0; i < incrementsPerThread; ++i) {
+                results[t].push_back(session->GenerateSeqnum());
+            }
+        });
+    }
+    for (auto &worker : workers) {
+        worker.join();
+    }
+    std::set<int64_t> unique;
+    for (const auto &result : results) {
+        unique.insert(result.begin(), result.end());
+    }
+    // 新会话计数器从 0 起：全量结果应为 1..threadCount*incrementsPerThread，不重不漏
+    EXPECT_EQ(static_cast<size_t>(threadCount) * incrementsPerThread, unique.size());
+    EXPECT_EQ(1, *unique.begin());
+    EXPECT_EQ(static_cast<int64_t>(threadCount) * incrementsPerThread, *unique.rbegin());
 }
 
 // ============== NotifyClientStatusChanged ==============

@@ -84,6 +84,12 @@ const size_t MAX_API_INSTACNE_SIZE = 1000;
 
 const size_t MAX_AUTH_CLIENT_SIZE = 16;
 
+// AuthEventInfo/AuthClientStatus 字段上限：SA 侧 ReadFromParcel 反序列化边界与
+// kit/NAPI 层校验共用同一组常量。content 对齐 kit 层契约，version/clientId 对齐 NAPI 层
+const size_t AUTH_EVENT_CONTENT_MAX_LEN = 10240;
+const size_t AUTH_EVENT_VERSION_MAX_LEN = 64;
+const size_t AUTH_CLIENT_ID_MAX_LEN = 256;
+
 } // namespace OHOS::Security::SecurityGuard
 
 #endif // SECURITY_GUARD_DEFINE_H

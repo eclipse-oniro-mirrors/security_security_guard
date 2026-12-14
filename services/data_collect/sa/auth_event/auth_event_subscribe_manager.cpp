@@ -351,17 +351,38 @@ std::vector<sptr<AuthEventSessionService>> AuthEventSubscribeManager::GetSubscri
     return result;
 }
 
-// 供 AuthCoordinator 收集全量 Client 信息（锁内快照，锁外由调用方使用）
-std::vector<sptr<AuthEventSessionService>> AuthEventSubscribeManager::GetAllSessions()
+// 供 AuthCoordinator 调用: 收集订阅了指定 serviceId 的全量 client 信息。
+// eventIds_/eventServiceMap_ 是会话可变状态、仅本锁内可读，过滤与组装整体在锁内
+// 完成后返回值快照，调用方锁外只消费快照（修复锁外遍历会话共享集合的数据竞争）。
+std::vector<AuthClientInfo> AuthEventSubscribeManager::CollectClientInfos(const std::string &serviceId)
 {
-    std::vector<sptr<AuthEventSessionService>> result;
+    std::vector<AuthClientInfo> infos;
     std::lock_guard<ffrt::mutex> lock(mutex_);
     for (const auto &session : sessions_) {
-        if (session != nullptr && session->IsValid()) {
-            result.push_back(session);
+        if (session == nullptr || !session->IsValid()) {
+            continue;
         }
+        // 按 provider 的 serviceId 过滤：只收集订阅了属于该 serviceId 的 eventId 的 client。
+        // 同一 client 若订阅了不同 serviceId 的 eventId，会在不同 provider 的列表里各出现一次，
+        // 但 subscribedEvents 只含属于该 serviceId 的 eventId（按 serviceId 拆分）。
+        std::vector<int64_t> matchedEvents;
+        for (const auto &eventId : session->GetEventIds()) {
+            if (session->GetServiceIdForEvent(eventId) == serviceId) {
+                matchedEvents.push_back(eventId);
+            }
+        }
+        if (matchedEvents.empty()) {
+            continue;  // 该 client 未订阅属于此 serviceId 的 eventId，跳过
+        }
+        AuthClientInfo info;
+        info.SetClientId(session->GetClientId());
+        info.SetBundleName(session->GetBundleName());
+        info.SetSubscribedEvents(matchedEvents);
+        info.SetDefaultTimeoutStrategy(session->GetTimeoutStrategy());
+        info.SetDefaultTimeoutMs(session->GetDefaultTimeoutMs());
+        infos.push_back(info);
     }
-    return result;
+    return infos;
 }
 } // namespace OHOS::Security::SecurityGuard
 

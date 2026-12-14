@@ -26,6 +26,7 @@
 #include "iremote_object.h"
 #include "nocopyable.h"
 
+#include "auth_client_info.h"
 #include "auth_event.h"
 #include "auth_event_session_service.h"
 #include "auth_strategy.h"
@@ -69,8 +70,10 @@ public:
     void NotifyAuthEvent(const AuthEvent &event);
     // 获取订阅了指定 eventId 的所有有效会话（供 AuthCoordinator 调用）
     std::vector<sptr<AuthEventSessionService>> GetSubscribedSessions(int64_t eventId);
-    // 获取全量有效会话快照（供 AuthCoordinator 收集 ClientInfo，锁内快照锁外使用）
-    std::vector<sptr<AuthEventSessionService>> GetAllSessions();
+    // 收集订阅了指定 serviceId 的全量 client 信息（供 AuthCoordinator 调用）。
+    // eventIds_/eventServiceMap_ 属会话可变状态、仅管理器锁内可读，过滤与组装整体
+    // 在锁内完成后返回值快照，调用方锁外只消费快照、不再触碰会话对象的可变状态。
+    std::vector<AuthClientInfo> CollectClientInfos(const std::string &serviceId);
     // 订阅者死亡清理入口（AuthEventSessionDeathRecipient 转调）
     void RemoveSession(const sptr<AuthEventSessionService> &session);
     // 双轨接入校验（主接口 CreateAuthEventClient 与 session 四方法前置共用）：

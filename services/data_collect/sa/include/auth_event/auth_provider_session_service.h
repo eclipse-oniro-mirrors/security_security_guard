@@ -40,8 +40,9 @@ public:
     pid_t GetPid() const { return pid_; }
     int32_t GetUid() const { return uid_; }
     std::string GetServiceId() const { return serviceId_; }
-    bool IsValid() const { return valid_; }
-    void MarkInvalid() { valid_ = false; }
+    // 原子读写：MarkInvalid 在协调者锁内调用，入口路径与 ffrt 任务存在锁外读
+    bool IsValid() const { return valid_.load(); }
+    void MarkInvalid() { valid_.store(false); }
     void SetDeathRecipient(const sptr<IRemoteObject::DeathRecipient> &recipient) { deathRecipient_ = recipient; }
     sptr<IRemoteObject::DeathRecipient> GetDeathRecipient() const { return deathRecipient_; }
     // P1-1: 断开 Provider 与 DeathRecipient 的循环引用，防止内存泄漏
@@ -75,7 +76,7 @@ private:
     int32_t uid_ {};
     std::string serviceId_ {};
     sptr<IRemoteObject> callback_ {};
-    bool valid_ {true};
+    std::atomic<bool> valid_ {true};  // 原子：锁内写、入口路径/ffrt 任务锁外读
     sptr<IRemoteObject::DeathRecipient> deathRecipient_ {};
     std::atomic<size_t> activeRequestCount_ {0};  // per-provider 并发请求计数
 };

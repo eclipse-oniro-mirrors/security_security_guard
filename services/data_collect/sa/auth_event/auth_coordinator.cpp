@@ -818,32 +818,10 @@ void AuthCoordinator::NotifyAuthResult(const sptr<IRemoteObject> &callback, cons
 
 std::vector<AuthClientInfo> AuthCoordinator::CollectClientInfos(const std::string &serviceId)
 {
-    std::vector<AuthClientInfo> infos;
-    auto sessions = AuthEventSubscribeManager::GetInstance().GetAllSessions();
-    for (const auto &session : sessions) {
-        if (session == nullptr) {
-            continue;
-        }
-        // 按 provider 的 serviceId 过滤：只收集订阅了属于该 serviceId 的 eventId 的 client。
-        // 同一 client 若订阅了不同 serviceId 的 eventId，会在不同 provider 的列表里各出现一次，
-        // 但 subscribedEvents 只含属于该 serviceId 的 eventId（按 serviceId 拆分）。
-        std::vector<int64_t> matchedEvents;
-        for (const auto &eventId : session->GetEventIds()) {
-            if (session->GetServiceIdForEvent(eventId) == serviceId) {
-                matchedEvents.push_back(eventId);
-            }
-        }
-        if (matchedEvents.empty()) {
-            continue;  // 该 client 未订阅属于此 serviceId 的 eventId，跳过
-        }
-        AuthClientInfo info;
-        info.SetClientId(session->GetClientId());
-        info.SetBundleName(session->GetBundleName());
-        info.SetSubscribedEvents(matchedEvents);
-        info.SetDefaultTimeoutStrategy(session->GetTimeoutStrategy());
-        info.SetDefaultTimeoutMs(session->GetDefaultTimeoutMs());
-        infos.push_back(info);
-    }
+    // eventIds_/eventServiceMap_ 是会话可变状态，只能持管理器锁读取；过滤与组装已
+    // 下沉到管理器锁内完成（GetSubscribedSessions 同款"锁内快照、锁外消费"模式），
+    // 本层只消费值快照，修复锁外遍历会话共享集合的数据竞争。
+    auto infos = AuthEventSubscribeManager::GetInstance().CollectClientInfos(serviceId);
     SGLOGD("collect client infos, serviceId=%{public}s, count=%{public}zu", serviceId.c_str(), infos.size());
     return infos;
 }
