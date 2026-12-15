@@ -206,7 +206,9 @@ int32_t AuthEventSubscribeManager::UnsubscribeAuthEvent(AuthEventSessionService 
 }
 
 // 验收: Client 扩展参数 — defaultTimeoutStrategy 保存到会话，供协调者超时处置时读取
-// 锁内存表，锁外转发到 Coordinator，驱动从严聚合与 promise 解阻塞（避免嵌套持锁）
+// IPC 异步应答: 返回码承载受理校验结果（长度/会话/容量），对外接口保持同步签名不变；
+// 从严聚合 + promise 解阻塞 + DENY HA 打点为慢路径，转 ffrt 异步执行，避免阻塞 SA IPC 线程。
+// 对齐 RequestAuthResult 的 P0-3 范式：锁内拷贝 sptr 传给 ffrt 任务，会话销毁后不 UAF
 int32_t AuthEventSubscribeManager::SetAuthResult(AuthEventSessionService *session, const AuthEvent &event,
     int32_t authStrategy)
 {
@@ -218,6 +220,7 @@ int32_t AuthEventSubscribeManager::SetAuthResult(AuthEventSessionService *sessio
         SGLOGE("content or metadata too long");
         return BAD_PARAM;
     }
+    sptr<AuthEventSessionService> sessionSptr;
     {
         std::lock_guard<ffrt::mutex> lock(mutex_);
         auto iter = FindSessionLocked(session);
@@ -231,11 +234,19 @@ int32_t AuthEventSubscribeManager::SetAuthResult(AuthEventSessionService *sessio
             return FILTER_EXCEED_LIMIT;
         }
         authResults_[event.GetEventId()] = strategy;
+        // P0-3: 拷贝 sptr 传给 ffrt 任务，避免裸指针在会话销毁后 UAF
+        sessionSptr = *iter;
     }
-    // 锁外转发到 Coordinator，驱动从严聚合与 promise 解阻塞
-    int32_t coordResult = AuthCoordinator::GetInstance().SetAuthResult(session, event, authStrategy);
-    SGLOGI("set auth result, eventId=%{public}" PRId64 ", authStrategy=%{public}d, coordResult=%{public}d",
-        event.GetEventId(), authStrategy, coordResult);
+    // 锁外异步转发到 Coordinator：迟到回填由 FindRoutingContext(分片已清理)/ctx.completed
+    // 既有竞态语义兜底，与超时路径行为一致（event 按值捕获，避免引用悬垂）
+    ffrt::submit([sessionSptr, event, authStrategy]() {
+        int32_t coordResult = AuthCoordinator::GetInstance().SetAuthResult(sessionSptr.GetRefPtr(), event,
+            authStrategy);
+        SGLOGI("async set auth result done, eventId=%{public}" PRId64 ", authStrategy=%{public}d"
+            ", coordResult=%{public}d", event.GetEventId(), authStrategy, coordResult);
+    });
+    SGLOGI("set auth result accepted, eventId=%{public}" PRId64 ", authStrategy=%{public}d",
+        event.GetEventId(), authStrategy);
     return SUCCESS;
 }
 
