@@ -68,7 +68,6 @@ public:
         int64_t uid {-1};
         std::string procName {};
     };
-    void StartTokenBucketTask();
     void StopTokenBucketTask();
     int UploadEvent(const SecurityCollector::Event &event);
     void DeInitDeviceId();
@@ -178,7 +177,6 @@ private:
     std::vector<SecEvent> events_ {};
     std::vector<SecurityCollector::Event> notifyEvents_ {};
     size_t eventsBuffSize_ {};
-    std::atomic<int32_t> tokenBucket_{};
     std::atomic<bool> isStopTokenBucketTask_ {false};
     std::map<std::string, std::set<int64_t>> reportedStickyEvents_;
     bool HasStickyEventReported(int64_t eventId, const std::string &clientId);

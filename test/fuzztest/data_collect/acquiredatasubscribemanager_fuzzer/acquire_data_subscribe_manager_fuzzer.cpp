@@ -112,7 +112,6 @@ bool AcquireDataSubscribeManagerFuzzTest1(FuzzedDataProvider &fdp)
     eventTmp.content = R"({"test":1})";
     AcquireDataSubscribeManager::GetInstance().UploadEvent(eventTmp);
     AcquireDataSubscribeManager::GetInstance().UploadEvent(event);
-    AcquireDataSubscribeManager::GetInstance().StartTokenBucketTask();
     AcquireDataSubscribeManager::GetInstance().StopTokenBucketTask();
     return true;
 }

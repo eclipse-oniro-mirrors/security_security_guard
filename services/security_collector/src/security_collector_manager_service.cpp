@@ -317,7 +317,7 @@ void SecurityCollectorManagerService::UnsetDeathRecipient(const sptr<IRemoteObje
 
 void SecurityCollectorManagerService::SubscriberDeathRecipient::OnRemoteDied(const wptr<IRemoteObject> &remote)
 {
-    LOGD("SecurityCollectorManagerService In");
+    LOGI("subscriberDied");
     if (remote == nullptr) {
         LOGE("remote object is nullptr");
         return;

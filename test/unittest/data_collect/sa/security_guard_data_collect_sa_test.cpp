@@ -553,7 +553,6 @@ HWTEST_F(SecurityGuardDataCollectSaTest, InsertSubscribeRecord_Success, TestSize
     AcquireDataSubscribeManager::GetInstance().StopClearEventCache();
     AcquireDataSubscribeManager::GetInstance().DeInitDeviceId();
     AcquireDataSubscribeManager::GetInstance().DeInitEventQueue();
-    AcquireDataSubscribeManager::GetInstance().StartTokenBucketTask();
     AcquireDataSubscribeManager::GetInstance().StopTokenBucketTask();
     AcquireDataSubscribeManager::GetInstance().GetAuditClientSessionMap();
     int32_t result = AcquireDataSubscribeManager::GetInstance().InsertSubscribeRecord(subscribeInfo, obj, "111");

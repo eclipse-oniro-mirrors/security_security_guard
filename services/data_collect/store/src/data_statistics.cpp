@@ -15,10 +15,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cinttypes>
 #include <chrono>
 #include <mutex>
 #include <string>
-#include <sstream>
 #include "ffrt.h"
 #include "ffrt_inner.h"
 #include "security_guard_log.h"
@@ -32,19 +32,49 @@ DataStatistics &DataStatistics::GetInstance()
     return instance;
 }
 
-void DataStatistics::IncrementRequestDataSubmit(uint64_t count)
+EventStats *DataStatistics::GetOrInitEventStats(int64_t eventId)
 {
-    requestDataSubmitDropCounters_.fetch_add(count);
+    std::lock_guard<ffrt::mutex> lock(statsMutex_);
+    auto it = eventStatsMap_.find(eventId);
+    if (it != eventStatsMap_.end()) {
+        return it->second.get();
+    }
+    auto stats = std::make_unique<EventStats>();
+    EventStats *ptr = stats.get();
+    eventStatsMap_[eventId] = std::move(stats);
+    return ptr;
 }
 
-void DataStatistics::IncrementInsertEvents(uint64_t count)
+void DataStatistics::IncrementRecv(int64_t eventId)
 {
-    insertEventsCounters_.fetch_add(count);
+    EventStats *stats = GetOrInitEventStats(eventId);
+    if (stats != nullptr) {
+        stats->recvCount.fetch_add(1);
+    }
 }
 
-void DataStatistics::IncrementPublishEvents(uint64_t count)
+void DataStatistics::IncrementTokenDrop(int64_t eventId)
 {
-    publishEventsDropCounters_.fetch_add(count);
+    EventStats *stats = GetOrInitEventStats(eventId);
+    if (stats != nullptr) {
+        stats->tokenDropCount.fetch_add(1);
+    }
+}
+
+void DataStatistics::IncrementQueueDrop(int64_t eventId)
+{
+    EventStats *stats = GetOrInitEventStats(eventId);
+    if (stats != nullptr) {
+        stats->queueDropCount.fetch_add(1);
+    }
+}
+
+void DataStatistics::IncrementPublish(int64_t eventId)
+{
+    EventStats *stats = GetOrInitEventStats(eventId);
+    if (stats != nullptr) {
+        stats->publishCount.fetch_add(1);
+    }
 }
 
 DataStatistics::DataStatistics()
@@ -75,14 +105,22 @@ void DataStatistics::RunLoop()
         if (!running_) {
             break;
         }
-        std::stringstream ss;
-        ss << "DataStatistics requestDataSubmitDropCounters = "
-           << requestDataSubmitDropCounters_.load()
-           << ", insertEventsCounters = "
-           << insertEventsCounters_.load()
-           << ", publishEventsDropCounters = "
-           << publishEventsDropCounters_.load();
-        SGLOGI("%{public}s", ss.str().c_str());
+
+        // 按 eventId 增量（打印后 reset 为 0，下一周期统计增量）
+        std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
+        for (auto &[eventId, stats] : eventStatsMap_) {
+            uint64_t recv = stats->recvCount.exchange(0);
+            uint64_t tokenDrop = stats->tokenDropCount.exchange(0);
+            uint64_t queueDrop = stats->queueDropCount.exchange(0);
+            uint64_t publish = stats->publishCount.exchange(0);
+            if (recv == 0 && tokenDrop == 0 && queueDrop == 0 && publish == 0) {
+                continue;  // 只打印非全零的 eventId
+            }
+            SGLOGI("EventStats eventId=%{public}" PRId64 " recv=%{public}" PRIu64
+                   " tokenDrop=%{public}" PRIu64 " queueDrop=%{public}" PRIu64
+                   " publish=%{public}" PRIu64,
+                   eventId, recv, tokenDrop, queueDrop, publish);
+        }
     }
 }
 } // namespace OHOS::Security::SecurityGuard
