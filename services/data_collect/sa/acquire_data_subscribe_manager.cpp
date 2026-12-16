@@ -109,6 +109,11 @@ AcquireDataSubscribeManager::AcquireDataSubscribeManager() : collectorListener_(
         SGLOGI("eventWrapper_ is nullptr");
     }
     events_.reserve(MAX_CACHE_EVENT_SIZE);
+    // 采集器收包统计拉取入口注册（拉模式）：统计线程每窗口打印前经此拉取聚合增量，
+    // 与框架侧计数同窗口合并打印；拉取时才转调 DataCollection，避免初始化顺序依赖
+    DataStatistics::GetInstance().SetCollectorStatsProvider([]() {
+        return SecurityCollector::DataCollection::GetInstance().QueryCollectorsStats();
+    });
 }
 
 AcquireDataSubscribeManager::~AcquireDataSubscribeManager()

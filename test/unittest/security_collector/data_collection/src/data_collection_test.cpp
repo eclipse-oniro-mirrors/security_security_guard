@@ -49,6 +49,19 @@ public:
     int Stop()  override {return 0;};
 };
 
+class StatsCollector : public SecurityCollector::ICollector {
+public:
+    int Start(std::shared_ptr<ICollectorFwk> api) override {return 0;};
+    int Stop()  override {return 0;};
+    std::unordered_map<int64_t, uint64_t> CollectStats() override
+    {
+        callTimes++;
+        return stats;
+    };
+    std::unordered_map<int64_t, uint64_t> stats {};
+    int callTimes {0};
+};
+
 class MockMyClass : public DataCollection {
 public:
     MOCK_METHOD3(LoadCollector, int(
@@ -664,5 +677,64 @@ HWTEST_F(DataCollectionTest, QuerySecurityEventBatchConcurrentWithCloseLib001, T
     closeThread.join();
     // 每个 ruler 每次都失败登记（so 无 GetCollector 导出），且全程无崩溃
     EXPECT_EQ(failedIdsCount.load(), 2 * loop);
+}
+
+HWTEST_F(DataCollectionTest, ShouldReturnEmptyWhileCollectStatsNotOverridden, testing::ext::TestSize.Level0)
+{
+    // 未 override CollectStats 的采集器走默认实现，返回空 map 且可重复调用
+    TestCollector collector;
+    EXPECT_TRUE(collector.CollectStats().empty());
+    EXPECT_TRUE(collector.CollectStats().empty());
+}
+
+HWTEST_F(DataCollectionTest, FailToGetStatsWhileNoCollectorLoaded, testing::ext::TestSize.Level0)
+{
+    // 无加载采集器时返回空 map
+    DataCollection collec {};
+    EXPECT_TRUE(collec.QueryCollectorsStats().empty());
+}
+
+HWTEST_F(DataCollectionTest, ShouldSkipCollectorsWhileLibNotLoaded, testing::ext::TestSize.Level0)
+{
+    // LibLoader 未 LoadLib（handle 为空）时 CallGetCollector 返回空指针，应跳过且不崩溃
+    DataCollection collec {};
+    collec.eventIdToLoaderMap_.emplace(1, LibLoader(""));
+    collec.eventIdToLoaderMap_.emplace(0x1C000007, LibLoader("testPath"));
+    EXPECT_TRUE(collec.QueryCollectorsStats().empty());
+}
+
+HWTEST_F(DataCollectionTest, ShouldAggregateByEventIdWhileMultipleCollectors, testing::ext::TestSize.Level0)
+{
+    // 多采集器增量按 eventId 聚合，每个采集器各调用一次
+    StatsCollector first;
+    first.stats = {{1, 10}, {2, 5}};
+    StatsCollector second;
+    second.stats = {{1, 3}};
+    auto stats = DataCollection::MergeCollectorsStats({&first, &second});
+    EXPECT_EQ(stats.size(), 2U);
+    EXPECT_EQ(stats[1], 13U);
+    EXPECT_EQ(stats[2], 5U);
+    EXPECT_EQ(first.callTimes, 1);
+    EXPECT_EQ(second.callTimes, 1);
+}
+
+HWTEST_F(DataCollectionTest, ShouldCallEachCollectorOnceWhileSameInstanceDuplicated, testing::ext::TestSize.Level0)
+{
+    // 同一采集器实例出现多次时按实例去重，CollectStats 只调用一次（FetchAndReset 语义防增量被吞）
+    StatsCollector collector;
+    collector.stats = {{1, 7}};
+    auto stats = DataCollection::MergeCollectorsStats({&collector, &collector, &collector});
+    EXPECT_EQ(stats.size(), 1U);
+    EXPECT_EQ(stats[1], 7U);
+    EXPECT_EQ(collector.callTimes, 1);
+}
+
+HWTEST_F(DataCollectionTest, ShouldReturnEmptyWhileCollectorsEmptyOrNullOrDefault, testing::ext::TestSize.Level0)
+{
+    // 空列表与空指针返回空 map；默认实现采集器（CollectStats 返回空）不产生条目
+    TestCollector defaultCollector;
+    EXPECT_TRUE(DataCollection::MergeCollectorsStats({}).empty());
+    EXPECT_TRUE(DataCollection::MergeCollectorsStats({nullptr}).empty());
+    EXPECT_TRUE(DataCollection::MergeCollectorsStats({&defaultCollector}).empty());
 }
 }

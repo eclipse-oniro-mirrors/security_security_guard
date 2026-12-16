@@ -15,6 +15,7 @@
 
 #include "data_collection.h"
 #include <cinttypes>
+#include <set>
 #include "json_cfg.h"
 #include "file_ex.h"
 #include "security_collector_log.h"
@@ -528,6 +529,39 @@ int32_t DataCollection::QuerySecurityEventBatch(const std::vector<SecurityEventR
     }
     LOGD("QuerySecurityEventBatch finish, failedCount=%{public}zu", failedEventIds.size());
     return SUCCESS;
+}
+
+std::unordered_map<int64_t, uint64_t> DataCollection::QueryCollectorsStats()
+{
+    LOGD("QueryCollectorsStats start");
+    // opMutex_ 串行化遍历与采集器代码执行，防止统计拉取与 CloseLib 的 dlclose 竞态
+    std::lock_guard<ffrt::mutex> opLock(opMutex_);
+    std::vector<ICollector *> collectors;
+    for (auto &it : eventIdToLoaderMap_) {
+        ICollector *collector = it.second.CallGetCollector();
+        if (collector != nullptr) {
+            collectors.push_back(collector);
+        }
+    }
+    auto stats = MergeCollectorsStats(collectors);
+    LOGD("QueryCollectorsStats finish, eventCount=%{public}zu", stats.size());
+    return stats;
+}
+
+std::unordered_map<int64_t, uint64_t> DataCollection::MergeCollectorsStats(std::vector<ICollector *> collectors)
+{
+    std::unordered_map<int64_t, uint64_t> stats;
+    std::set<ICollector *> called;
+    for (ICollector *collector : collectors) {
+        if (collector == nullptr || called.count(collector) != 0) {
+            continue;
+        }
+        called.insert(collector);
+        for (const auto &[eventId, count] : collector->CollectStats()) {
+            stats[eventId] += count;
+        }
+    }
+    return stats;
 }
 
 int DataCollection::LoadAndQueryBySoPath(const std::string &soPath, const std::vector<SecurityEventRuler> &rulers,

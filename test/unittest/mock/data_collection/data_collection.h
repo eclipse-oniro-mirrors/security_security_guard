@@ -19,6 +19,8 @@
 #include "gmock/gmock.h"
 #include "parcel.h"
 
+#include <cstdint>
+#include <unordered_map>
 #include <vector>
 #include "ffrt.h"
 #include "lib_loader.h"
@@ -65,6 +67,8 @@ public:
     MOCK_METHOD3(QuerySecurityEventBatch, int32_t(const std::vector<SecurityEventRuler> &rulers,
         std::vector<SecurityEvent> &events, std::vector<int64_t> &failedEventIds));
     MOCK_METHOD1(QuerySecurityEventConfig, int32_t(std::string &result));
+    // 采集器收包统计拉取（拉模式）：mock 默认返回空 map，端到端接线用例经 EXPECT_CALL 注入增量
+    MOCK_METHOD0(QueryCollectorsStats, std::unordered_map<int64_t, uint64_t>());
     void CloseLib() {};
 };
 }

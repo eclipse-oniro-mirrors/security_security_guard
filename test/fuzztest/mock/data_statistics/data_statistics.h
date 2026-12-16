@@ -17,6 +17,8 @@
 #define TEST_FUZZTEST_MOCK_DATA_STATISTICS_DATA_STATISTICS_H
 
 #include <cstdint>
+#include <functional>
+#include <unordered_map>
 
 namespace OHOS::Security::SecurityGuard {
 
@@ -29,6 +31,9 @@ public:
     void IncrementTokenDrop(int64_t eventId);
     void IncrementQueueDrop(int64_t eventId);
     void IncrementPublish(int64_t eventId);
+
+    // 采集器收包统计拉取入口注入（fuzz 环境空实现，统计不参与 fuzz）
+    void SetCollectorStatsProvider(std::function<std::unordered_map<int64_t, uint64_t>()> provider);
 
 private:
     DataStatistics();
