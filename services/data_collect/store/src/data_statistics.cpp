@@ -93,55 +93,52 @@ std::unordered_map<int64_t, uint64_t> DataStatistics::PullCollectorStats()
     return collectorStatsProvider_();
 }
 
+std::map<int64_t, DataStatistics::WindowStats> DataStatistics::SnapshotWindow(
+    const std::unordered_map<int64_t, uint64_t> &collectRecv)
+{
+    std::map<int64_t, WindowStats> windows {};
+    std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
+    // eventId 升序并集：仅采集器侧有增量的 eventId 也纳入（recv=0，采集器收到而框架没收到的关键场景）
+    std::set<int64_t> eventIds;
+    for (const auto &item : eventStatsMap_) {
+        eventIds.insert(item.first);
+    }
+    for (const auto &item : collectRecv) {
+        if (item.second != 0) {
+            eventIds.insert(item.first);
+        }
+    }
+    for (int64_t eventId : eventIds) {
+        WindowStats window {};
+        auto it = eventStatsMap_.find(eventId);
+        if (it != eventStatsMap_.end()) {
+            window.recv = it->second->recvCount.exchange(0);
+            window.tokenDrop = it->second->tokenDropCount.exchange(0);
+            window.queueDrop = it->second->queueDropCount.exchange(0);
+            window.publish = it->second->publishCount.exchange(0);
+        }
+        auto collectIt = collectRecv.find(eventId);
+        if (collectIt != collectRecv.end()) {
+            window.collectRecv = collectIt->second;
+        }
+        if (window.recv == 0 && window.collectRecv == 0 && window.tokenDrop == 0
+            && window.queueDrop == 0 && window.publish == 0) {
+            continue;
+        }
+        windows[eventId] = window;
+    }
+    return windows;
+}
+
 std::map<int64_t, std::string> DataStatistics::ReportWindow(
     const std::unordered_map<int64_t, uint64_t> &collectRecv)
 {
-    struct WindowStats {
-        uint64_t recv {0};
-        uint64_t collectRecv {0};
-        uint64_t tokenDrop {0};
-        uint64_t queueDrop {0};
-        uint64_t publish {0};
-    };
-    // 锁内仅做快照与清零，格式化与打印移到锁外（statsMutex_ 为 Increment* 热路径共用锁）
-    std::map<int64_t, WindowStats> windows {};
-    {
-        std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
-        // eventId 升序并集：仅采集器侧有增量的 eventId 也打印（recv=0，采集器收到而框架没收到的关键场景）
-        std::set<int64_t> eventIds;
-        for (const auto &item : eventStatsMap_) {
-            eventIds.insert(item.first);
-        }
-        for (const auto &item : collectRecv) {
-            if (item.second != 0) {
-                eventIds.insert(item.first);
-            }
-        }
-        for (int64_t eventId : eventIds) {
-            WindowStats window {};
-            auto it = eventStatsMap_.find(eventId);
-            if (it != eventStatsMap_.end()) {
-                window.recv = it->second->recvCount.exchange(0);
-                window.tokenDrop = it->second->tokenDropCount.exchange(0);
-                window.queueDrop = it->second->queueDropCount.exchange(0);
-                window.publish = it->second->publishCount.exchange(0);
-            }
-            auto collectIt = collectRecv.find(eventId);
-            if (collectIt != collectRecv.end()) {
-                window.collectRecv = collectIt->second;
-            }
-            if (window.recv == 0 && window.collectRecv == 0 && window.tokenDrop == 0
-                && window.queueDrop == 0 && window.publish == 0) {
-                continue;
-            }
-            windows[eventId] = window;
-        }
-    }
+    std::map<int64_t, WindowStats> windows = SnapshotWindow(collectRecv);
     std::map<int64_t, std::string> lines {};
     for (const auto &[eventId, window] : windows) {
         std::stringstream ss;
-        ss << "EventStats eventId=" << eventId << " recv=" << window.recv
-            << " collectRecv=" << window.collectRecv << " tokenDrop=" << window.tokenDrop
+        ss << "EventStats eventId=" << eventId << " collectRecv=" << window.collectRecv
+            << " recv=" << window.recv << " tokenDrop=" << window.tokenDrop
             << " queueDrop=" << window.queueDrop << " publish=" << window.publish;
         lines[eventId] = ss.str();
         SGLOGI("%{public}s", lines[eventId].c_str());

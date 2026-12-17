@@ -51,7 +51,7 @@ HWTEST_F(DataStatisticsTest, ShouldMergeCollectRecvWithFrameworkCountersInOneLin
     stats.IncrementTokenDrop(1);
     auto lines = stats.ReportWindow({{1, 5}});
     EXPECT_EQ(lines.size(), 1U);
-    EXPECT_EQ(lines[1], "EventStats eventId=1 recv=2 collectRecv=5 tokenDrop=1 queueDrop=0 publish=0");
+    EXPECT_EQ(lines[1], "EventStats eventId=1 collectRecv=5 recv=2 tokenDrop=1 queueDrop=0 publish=0");
     // 打印后框架计数清零，下一窗口无增量不再打印该 eventId
     EXPECT_TRUE(stats.ReportWindow({}).empty());
 }
@@ -62,7 +62,7 @@ HWTEST_F(DataStatisticsTest, ShouldPrintLineWhileOnlyCollectorIncrement, TestSiz
     auto lines = stats.ReportWindow({{0x1C000007, 3}});
     EXPECT_EQ(lines.size(), 1U);
     EXPECT_EQ(lines[0x1C000007],
-        "EventStats eventId=469762055 recv=0 collectRecv=3 tokenDrop=0 queueDrop=0 publish=0");
+        "EventStats eventId=469762055 collectRecv=3 recv=0 tokenDrop=0 queueDrop=0 publish=0");
     // 仅采集器侧有增量的 eventId 只打印，不落框架计数表
     EXPECT_TRUE(stats.eventStatsMap_.empty());
 }

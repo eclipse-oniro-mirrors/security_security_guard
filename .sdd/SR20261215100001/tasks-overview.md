@@ -76,6 +76,7 @@ T1 → T2 → T3
 - 待处理：单测 5 例设备运行（见待处理用例登记，T3 收尾统一上机回归）
 - 后续须知：T3 须知——① ADSM 构造函数注册 `DataStatistics::GetInstance().SetCollectorStatsProvider(...)`，lambda 转调 `DataCollection::GetInstance().QueryCollectorsStats()`（fuzz mock 已备 no-op，ADSM 编译不受 fuzz 目标影响）；② provider 只需注册一次，无需反注册（退出期跨单例析构顺序为登记的理论风险，见 t2-review-report A-3）；③ 单测 stub 3 份与 fuzz mock 均已含新接口，后续改 data_statistics.h 必须同步 4 处（3 stub + 1 fuzz mock）
 - 证据：单独执行模式（无 AAW step）；`hb build security_guard -t` 编译全绿（含 fuzz 目标）；SecurityGuardDataCollectSaTest 产物 5 个新增用例注册确认；语义 Review 双 Reviewer pass，6 findings（3 修复/A-1 A-2 B-1、1 登记/A-3、1 拒绝/B-2、1 无需处置/B-3，报告 `.context/t2-review-report.md`、重验 `.context/t2-revalidation.md`）；CodeCheck mock 模式 pass（`.context/t2-codecheck-report.json`）
+- 交付后追加调整（2026-12-17）：① 按用户要求 ReportWindow（55 行超限）拆为 SnapshotWindow（36 行，锁内快照/并集/清零/五零跳过）+ ReportWindow（15 行，锁外格式化/打印），WindowStats 提为类内私有嵌套结构，3 处 stub 同步；② 对齐用户手工调整后的打印字段顺序（eventId, collectRecv, recv, tokenDrop, queueDrop, publish），同步修正 2 处测试断言（原断言为旧顺序，真机必失败）；重验 `hb build security_guard -t` 全绿
 - 候选提交信息：`feat(sg): add collector stats provider and merge collectRecv into DataStatistics window report (T2)`
 
 ### T3：ADSM 注册 provider 端到端接线

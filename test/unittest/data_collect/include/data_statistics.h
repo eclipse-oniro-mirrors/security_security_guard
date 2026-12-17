@@ -63,8 +63,18 @@ private:
     // 经 provider 拉取采集器增量，provider 未注册时返回空 map；调用方需持有 mutex_
     //（provider 内部会取 DataCollection 的 opMutex_，锁序 mutex_ → opMutex_ 无环且不持 statsMutex_）
     std::unordered_map<int64_t, uint64_t> PullCollectorStats();
-    // 窗口打印：框架计数与采集器增量按 eventId 并集合并为单行（含仅采集器侧有增量的 eventId），
-    // 五字段全零跳过，打印后框架计数清零；返回实际打印的行（供单测断言合并与格式）
+    // 窗口快照值：框架计数与采集器增量的合并视图
+    struct WindowStats {
+        uint64_t recv {0};
+        uint64_t collectRecv {0};
+        uint64_t tokenDrop {0};
+        uint64_t queueDrop {0};
+        uint64_t publish {0};
+    };
+    // statsMutex_ 下取窗口快照：eventId 升序并集（含仅采集器侧有增量的 eventId）、计数清零、五字段全零跳过
+    std::map<int64_t, WindowStats> SnapshotWindow(const std::unordered_map<int64_t, uint64_t> &collectRecv);
+    // 窗口打印：快照格式化为 per-eventId 单行并打点，返回实际打印的行（供单测断言合并与格式）；
+    // 格式化与打印在锁外（statsMutex_ 为 Increment* 热路径共用锁）
     std::map<int64_t, std::string> ReportWindow(const std::unordered_map<int64_t, uint64_t> &collectRecv);
 
     std::atomic<bool> running_ { false };
