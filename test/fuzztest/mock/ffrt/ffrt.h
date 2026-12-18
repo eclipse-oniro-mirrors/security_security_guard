@@ -84,4 +84,28 @@ namespace ffrt {
     inline void wait() {}
 }
 
+// ffrt timer mock：与生产 c/timer.h 对齐的最小形态。测试环境任务同步内联执行（submit 直接调用），
+// 完成路径不依赖定时器，超时兜底路径在测试中不可达；返回有效句柄避免误报错误日志。
+// 注意：data 所有权约定与生产一致由回调方持有，mock 不触发回调，持有方为 ScheduleModelResultTimeout 的失败分支
+typedef enum {
+    ffrt_qos_inherit = -1,
+    ffrt_qos_background,
+    ffrt_qos_utility,
+    ffrt_qos_default,
+    ffrt_qos_user_initiated,
+} ffrt_qos_default_t;
+typedef ffrt_qos_default_t ffrt_qos_t;
+typedef void (*ffrt_timer_cb)(void *data);
+typedef int ffrt_timer_t;
+inline ffrt_timer_t ffrt_timer_start(ffrt_qos_t qos, uint64_t timeout, void *data, ffrt_timer_cb cb, bool repeat)
+{
+    (void)qos; (void)timeout; (void)data; (void)cb; (void)repeat;
+    return 0;
+}
+inline int ffrt_timer_stop(ffrt_qos_t qos, ffrt_timer_t handle)
+{
+    (void)qos; (void)handle;
+    return 0;
+}
+
 #endif  // TEST_FUZZTEST_MOCK_FFRT_FFRT_H
