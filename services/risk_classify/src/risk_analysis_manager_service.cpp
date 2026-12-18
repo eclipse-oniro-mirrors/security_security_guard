@@ -15,7 +15,6 @@
 
 #include "risk_analysis_manager_service.h"
 
-#include <atomic>
 #include <memory>
 #include <thread>
 #include <cinttypes>
@@ -47,9 +46,6 @@ REGISTER_SYSTEM_ABILITY_BY_ID(RiskAnalysisManagerService, RISK_ANALYSIS_MANAGER_
 
 namespace {
     constexpr int32_t DELAY_TIME = 5000;
-    // 回调超时兜底：需先于 SDK 侧 16s 本地超时（sg_classify_client.cpp 的 TIMEOUT_REPLY）触发，
-    // 留 1s 余量保证超时空结果回调先于客户端本地超时送达，避免被其丢弃
-    constexpr uint64_t TIMEOUT_CALLBACK_MS = 15000;
     constexpr const char* REQUEST_PERMISSION = "ohos.permission.securityguard.REQUEST_SECURITY_MODEL_RESULT";
     constexpr const char* QUERY_SECURITY_MODEL_RESULT_PERMISSION = "ohos.permission.QUERY_SECURITY_MODEL_RESULT";
     const std::vector<uint32_t> MODELIDS = {
@@ -61,9 +57,8 @@ namespace {
     };
     typedef bool (*InitAllConfigFunc)();
 
-    // 单次请求的异步上下文：分析完成与超时回调并发竞争，先到者生效（reported 原子防双发）
+    // 单次请求的异步上下文：跨线程携带回调代理与打点事件到 ffrt 任务
     struct ModelResultContext {
-        std::atomic<bool> reported { false };
         std::string devId;
         uint32_t modelId { 0 };
         ClassifyEvent event {};
@@ -72,9 +67,6 @@ namespace {
 
     void CompleteModelResult(const std::shared_ptr<ModelResultContext> &context, std::string result)
     {
-        if (context->reported.exchange(true)) {
-            return;
-        }
         context->event.status = result;
         BigData::ReportClassifyEvent(context->event);
         // 接口第三参为非 const 引用，按值传入保证可绑定
@@ -84,6 +76,7 @@ namespace {
     void PushRiskAnalysisTask(uint32_t modelId, const std::string &param,
         const std::shared_ptr<ModelResultContext> &context)
     {
+        // 结果就绪即回调：模型慢则回调晚到、挂死则不回调（存量取舍一致，调用方 SDK 有本地超时兜底）
         auto task = [modelId, param, context] {
             SGLOGD("modelId=%{public}u", modelId);
             std::string result;
@@ -97,31 +90,6 @@ namespace {
             CompleteModelResult(context, result);
         };
         ffrt::submit(task);
-    }
-
-    void OnModelResultTimeout(void *data)
-    {
-        // 超时以空结果回调，与原同步实现的超时语义一致；分析迟到时 CompleteModelResult 防双发
-        auto *holder = static_cast<std::shared_ptr<ModelResultContext> *>(data);
-        CompleteModelResult(*holder, "");
-        delete holder;
-    }
-
-    void ScheduleModelResultTimeout(const std::shared_ptr<ModelResultContext> &context)
-    {
-        // ffrt 定时器超时兜底，不占用 ffrt worker 等待；一次性触发，无需取消（防双发由 reported 保证）。
-        // C 接口仅接受 void*，堆上装箱一个 shared_ptr 拷贝（与 context 别名同一 ModelResultContext，
-        // 保证到定时器触发前对象存活）；make_shared 无法别名既有对象，改用 make_unique 装箱，
-        // 失败分支由 unique_ptr 自动释放，成功路径 release 移交所有权给定时器回调
-        std::unique_ptr<std::shared_ptr<ModelResultContext>> holder =
-            std::make_unique<std::shared_ptr<ModelResultContext>>(context);
-        ffrt_timer_t timer = ffrt_timer_start(ffrt_qos_default, TIMEOUT_CALLBACK_MS, holder.get(),
-            OnModelResultTimeout, false);
-        if (timer == -1) {
-            SGLOGE("ffrt_timer_start failed, result only from analysis completion");
-            return;
-        }
-        holder.release();
     }
 }
 
@@ -195,8 +163,8 @@ ErrCode RiskAnalysisManagerService::RequestSecurityModelResult(const std::string
     const std::string &param, const sptr<IRemoteObject> &cb)
 {
     SGLOGD("enter RiskAnalysisManagerService RequestSecurityModelResult");
-    // 权限校验与调用方身份捕获必须在 IPC 线程完成；等待与回调移入 ffrt/定时器，不阻塞 IPC 线程。
-    // 返回码语义为受理结果，最终结果与超时空结果经 ResponseSecurityModelResult 回调送达
+    // 权限校验与调用方身份捕获必须在 IPC 线程完成；查询与回调移入 ffrt，不阻塞 IPC 线程。
+    // 返回码语义为受理结果，模型结果就绪即经 ResponseSecurityModelResult 回调送达
     int32_t ret = IsCallerHasApiPermission("RequestSecurityModelResult");
     if (ret != SUCCESS) {
         SGLOGE("permission err");
@@ -213,7 +181,6 @@ ErrCode RiskAnalysisManagerService::RequestSecurityModelResult(const std::string
     context->event.time = SecurityGuardUtils::GetDate();
     context->proxy = proxy;
     PushRiskAnalysisTask(modelId, param, context);
-    ScheduleModelResultTimeout(context);
     return SUCCESS;
 }
 

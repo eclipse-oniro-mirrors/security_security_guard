@@ -31,8 +31,7 @@
 
 #ifndef SECURITY_GUARD_TRIM_MODEL_ANALYSIS
 namespace {
-    // 本地等待兜底：需晚于服务端 15s 回调超时（risk_analysis_manager_service.cpp 的 TIMEOUT_CALLBACK_MS），
-    // 留 1s 余量保证服务端超时空结果回调先送达，本地超时仅在回调丢失（如 SA 死亡）时触发
+    // 本地等待兜底：服务端结果就绪即回调，本超时仅在回调丢失（SA 死亡、模型挂死等）时触发
     constexpr int32_t TIMEOUT_REPLY = 16000;
 }
 
