@@ -90,7 +90,7 @@ void SecurityCollectorManagerServiceFuzzTest(const uint8_t* data, size_t size)
     SecurityCollectorManagerService::ReportScSubscribeEvent(scEvent);
     SecurityCollectorManagerService::ReportScUnsubscribeEvent(scuEvent);
     SecurityCollectorManagerService::GetAppName();
-    SecurityCollectorManagerService::HasPermission(string);
+    SecurityCollectorManagerService::IsCallerAllowed();
     service.CleanSubscriber(obj);
     service.ExecuteOnNotifyByTask(nullptr, event);
 }

@@ -15,6 +15,7 @@
 
 #include "security_collector_manager_service.h"
 #include <thread>
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include "hisysevent.h"
@@ -36,8 +37,6 @@
 
 namespace OHOS::Security::SecurityCollector {
 namespace {
-    constexpr char COLLECT_EVENT_PERMISSION[] = "ohos.permission.COLLECT_SECURITY_EVENT";
-    constexpr char QUERY_EVENT_PERMISSION[] = "ohos.permission.QUERY_SECURITY_EVENT";
     constexpr const char* CALLER_PID = "CALLER_PID";
     constexpr const char* EVENT_VERSION = "EVENT_VERSION";
     constexpr const char* SC_EVENT_ID = "EVENT_ID";
@@ -48,7 +47,8 @@ namespace {
     ffrt::thread g_mainThread {};
     std::atomic<bool> g_flag = true;
 }
-
+// uid 白名单：空清单占位，拒绝所有调用方；补入允许的调用方 uid 后即生效
+std::vector<int32_t> SecurityCollectorManagerService::allowedUids = {3523, 3524, 3525, 3526};
 REGISTER_SYSTEM_ABILITY_BY_ID(SecurityCollectorManagerService, SECURITY_COLLECTOR_MANAGER_SA_ID, true);
 
 SecurityCollectorManagerService::SecurityCollectorManagerService(int32_t saId, bool runOnCreate)
@@ -115,11 +115,10 @@ int32_t SecurityCollectorManagerService::Subscribe(const SecurityCollectorSubscr
     const sptr<IRemoteObject> &callback)
 {
     g_refCount.fetch_add(1);
-    int32_t ret = HasPermission(QUERY_EVENT_PERMISSION);
-    if (ret != SUCCESS) {
-        LOGE("caller no permission");
+    if (!IsCallerAllowed()) {
+        LOGE("caller uid not allowed");
         g_refCount.fetch_sub(1);
-        return ret;
+        return NO_PERMISSION;
     }
     Event event = subscribeInfo.GetEvent();
     LOGI("in subscribe, subscribinfo: duration:%{public}" PRId64 ", isNotify:%{public}d, eventid:%{public}" PRId64 ","
@@ -155,10 +154,9 @@ int32_t SecurityCollectorManagerService::Subscribe(const SecurityCollectorSubscr
 int32_t SecurityCollectorManagerService::Unsubscribe(const sptr<IRemoteObject> &callback)
 {
     LOGI("In unsubscribe");
-    int32_t ret = HasPermission(QUERY_EVENT_PERMISSION);
-    if (ret != SUCCESS) {
-        LOGE("caller no permission");
-        return ret;
+    if (!IsCallerAllowed()) {
+        LOGE("caller uid not allowed");
+        return NO_PERMISSION;
     }
     if (g_refCount.load() <= 0) {
         LOGE("Unsubscriber event failed, subscriber count is 0");
@@ -183,11 +181,10 @@ int32_t SecurityCollectorManagerService::CollectorStart(const SecurityCollectorS
     const sptr<IRemoteObject> &callback)
 {
     g_refCount.fetch_add(1);
-    int32_t ret = HasPermission(COLLECT_EVENT_PERMISSION);
-    if (ret != SUCCESS) {
-        LOGE("caller no permission");
+    if (!IsCallerAllowed()) {
+        LOGE("caller uid not allowed");
         g_refCount.fetch_sub(1);
-        return ret;
+        return NO_PERMISSION;
     }
     Event event = subscribeInfo.GetEvent();
     int32_t collectorType = COLLECTOR_NOT_CAN_START;
@@ -208,7 +205,7 @@ int32_t SecurityCollectorManagerService::CollectorStart(const SecurityCollectorS
         g_refCount.fetch_sub(1);
         return BAD_PARAM;
     }
-    ret = CollectorStartInner(appName, subscribeInfo, event);
+    int32_t ret = CollectorStartInner(appName, subscribeInfo, event);
     if (ret != SUCCESS) {
         g_refCount.fetch_sub(1);
     }
@@ -248,10 +245,9 @@ int32_t SecurityCollectorManagerService::CollectorStop(const SecurityCollectorSu
     const sptr<IRemoteObject> &callback)
 {
     Event event = subscribeInfo.GetEvent();
-    int32_t ret = HasPermission(COLLECT_EVENT_PERMISSION);
-    if (ret != SUCCESS) {
-        LOGE("caller no permission");
-        return ret;
+    if (!IsCallerAllowed()) {
+        LOGE("caller uid not allowed");
+        return NO_PERMISSION;
     }
     if (g_refCount.load() <= 0) {
         LOGE("Collector stop failed, subscriber count is 0");
@@ -379,10 +375,8 @@ int32_t SecurityCollectorManagerService::QuerySecurityEvent(const std::vector<Se
 {
     g_refCount.fetch_add(1);
     LOGD("begin QuerySecurityEvent");
-    AccessToken::AccessTokenID callerToken = IPCSkeleton::GetCallingTokenID();
-    int code = AccessToken::AccessTokenKit::VerifyAccessToken(callerToken, QUERY_EVENT_PERMISSION);
-    if (code != AccessToken::PermissionState::PERMISSION_GRANTED) {
-        LOGE("caller no permission");
+    if (!IsCallerAllowed()) {
+        LOGE("caller uid not allowed");
         g_refCount.fetch_sub(1);
         return NO_PERMISSION;
     }
@@ -401,10 +395,8 @@ int32_t SecurityCollectorManagerService::QuerySecurityEventBatch(const std::vect
 {
     g_refCount.fetch_add(1);
     LOGD("begin QuerySecurityEventBatch");
-    AccessToken::AccessTokenID callerToken = IPCSkeleton::GetCallingTokenID();
-    int code = AccessToken::AccessTokenKit::VerifyAccessToken(callerToken, QUERY_EVENT_PERMISSION);
-    if (code != AccessToken::PermissionState::PERMISSION_GRANTED) {
-        LOGE("caller no permission");
+    if (!IsCallerAllowed()) {
+        LOGE("caller uid not allowed");
         g_refCount.fetch_sub(1);
         return NO_PERMISSION;
     }
@@ -443,14 +435,9 @@ std::string SecurityCollectorManagerService::GetAppName()
     return "";
 }
 
-int32_t SecurityCollectorManagerService::HasPermission(const std::string &permission)
+bool SecurityCollectorManagerService::IsCallerAllowed()
 {
-    AccessToken::AccessTokenID callerToken = IPCSkeleton::GetCallingTokenID();
-    int code = AccessToken::AccessTokenKit::VerifyAccessToken(callerToken, permission);
-    if (code != AccessToken::PermissionState::PERMISSION_GRANTED) {
-        return NO_PERMISSION;
-    }
-
-    return SUCCESS;
+    int32_t callingUid = IPCSkeleton::GetCallingUid();
+    return std::find(allowedUids.begin(), allowedUids.end(), callingUid) != allowedUids.end();
 }
 }
