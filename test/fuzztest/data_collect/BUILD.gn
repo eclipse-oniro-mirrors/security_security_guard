@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import("//base/security/security_guard/security_guard.gni")
+
 group("fuzztest") {
   testonly = true
   deps = [
@@ -22,7 +24,12 @@ group("fuzztest") {
     "datacollectmanagerservice_fuzzer:DataCollectManagerServiceFuzzTest" ,
     "securityeventquerycallbackproxy_fuzzer:SecurityEventQueryCallbackProxyFuzzTest",
     "datacollectmanagerserviceclib_fuzzer:DataCollectManagerServiceClibFuzzTest",
-    "authcoordinator_fuzzer:AuthCoordinatorFuzzTest",
-    "authcallbackstub_fuzzer:AuthCallbackStubFuzzTest",
   ]
+  # AuthEvent 框架 fuzzer 仅在开启 security_guard_auth_event_enable 的设备（PC）编译
+  if (security_guard_auth_event_enable) {
+    deps += [
+      "authcoordinator_fuzzer:AuthCoordinatorFuzzTest",
+      "authcallbackstub_fuzzer:AuthCallbackStubFuzzTest",
+    ]
+  }
 }

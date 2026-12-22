@@ -34,7 +34,6 @@
 #undef private
 #undef protected
 
-#ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
 using namespace OHOS;
 using namespace OHOS::Security;
 using namespace OHOS::Security::SecurityGuard;
@@ -182,12 +181,6 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
     ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
     return true;
 }
-#else
-bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
-{
-    return true;
-}
-#endif
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
