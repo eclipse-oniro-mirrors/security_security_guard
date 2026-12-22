@@ -107,9 +107,9 @@ void AuthEventStatistics::DumpAndReset()
             dispatchFail == 0 && reply == 0 && notifyResult == 0) {
             continue;  // 只打印非全零的 eventId
         }
-        SGLOGI("AuthEventStats eventId=%{public}" PRId64 " recvRequest=%{public}" PRIu64 
-            " recvRequestReject=%{public}" PRIu64 " dispatch=%{public}" PRIu64 " dispatchFail=%{public}" PRIu64
-            " reply=%{public}" PRIu64 " notifyResult=%{public}" PRIu64,
+        SGLOGI("AuthEventStats eventId = %{public}" PRId64 " recvRequest = %{public}" PRIu64
+            " recvRequestReject = %{public}" PRIu64 " dispatch = %{public}" PRIu64 " dispatchFail = %{public}" PRIu64
+            " reply = %{public}" PRIu64 " notifyResult = %{public}" PRIu64,
             eventId, recvRequest, recvRequestReject, dispatch, dispatchFail, reply, notifyResult);
     }
 }
