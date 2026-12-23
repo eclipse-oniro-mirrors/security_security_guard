@@ -803,11 +803,11 @@ HWTEST_F(AuthCoordinatorTest, NotifyAuthResultNullCallback001, TestSize.Level0)
 {
     AuthResult result;
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.NotifyAuthResult(nullptr, result);  // null 早退，无 IPC
+    coordinator.NotifyAuthResult(nullptr, result, 99001);  // null 早退，无 IPC
     // null 调用不破坏后续有效投递：同 mock 上恰一次 SendRequest（本用例内同步校验）
     auto cb = CreateRemoteObject();
     EXPECT_CALL(*cb, SendRequest(_, _, _, _)).Times(1).WillOnce(Return(SUCCESS));
-    coordinator.NotifyAuthResult(cb, result);
+    coordinator.NotifyAuthResult(cb, result, 99001);
     testing::Mock::VerifyAndClearExpectations(cb.GetRefPtr());
 }
 
@@ -818,7 +818,7 @@ HWTEST_F(AuthCoordinatorTest, NotifyAuthResultValid001, TestSize.Level0)
     AuthResult result;
     result.SetMergedAuthStrategy(AuthStrategy::DENY);
     auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.NotifyAuthResult(cb, result);
+    coordinator.NotifyAuthResult(cb, result, 99001);
     SUCCEED();
 }
 

@@ -27,6 +27,7 @@
 #include "accesstoken_kit.h"
 #include "auth_event_device_info.h"
 #include "auth_event_reporter.h"
+#include "auth_event_statistics.h"
 #include "auth_event_subscribe_manager.h"
 #include "auth_provider_callback_proxy.h"
 #include "auth_provider_session_service.h"
@@ -303,6 +304,7 @@ void AuthCoordinator::PushEventsToClients(const AuthEventInfo &eventInfo,
     std::string date = SecurityGuardUtils::GetDate();
     size_t pushFailed = 0;
     for (size_t i = 0; i < targets.size() && i < result.seqnums.size() && i < result.clientIds.size(); ++i) {
+        AuthEventStatistics::GetInstance().IncrementDispatch(eventInfo.GetEventId());
         // 正常阻断事件保持 status 默认 0（AuthEventStatus::NORMAL），仅降级路径 NotifyDegradedClient 打标
         AuthEvent event(eventInfo.GetEventId(), eventInfo.GetContent());
         int64_t seqnum = result.seqnums[i];
@@ -315,6 +317,7 @@ void AuthCoordinator::PushEventsToClients(const AuthEventInfo &eventInfo,
         auto proxy = iface_cast<IAuthEventCallback>(targets[i].first);
         if (proxy == nullptr) {
             pushFailed++;
+            AuthEventStatistics::GetInstance().IncrementDispatchFail(eventInfo.GetEventId());
             SGLOGE("callback proxy is null, eventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64,
                 eventInfo.GetEventId(), clientId.c_str(), seqnum);
             continue;
@@ -322,6 +325,7 @@ void AuthCoordinator::PushEventsToClients(const AuthEventInfo &eventInfo,
         int32_t ret = proxy->OnAuthEvent(event, seqnum);
         if (ret != SUCCESS) {
             pushFailed++;
+            AuthEventStatistics::GetInstance().IncrementDispatchFail(eventInfo.GetEventId());
             SGLOGE("OnAuthEvent failed, eventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64
                 ", ret=%{public}d", eventInfo.GetEventId(), clientId.c_str(), seqnum, ret);
             continue;
@@ -537,6 +541,7 @@ struct ActiveRequestGuard {
 void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> provider,
     const AuthEventInfo &event, const sptr<IRemoteObject> &resultCallback)
 {
+    AuthEventStatistics::GetInstance().IncrementRecvRequest(event.GetEventId());
     SGLOGI("submit ffrt task, eventId=%{public}" PRId64, event.GetEventId());
     ffrt::submit([this, provider, event, resultCallback]() {
         SGLOGI("ffrt task start");
@@ -547,7 +552,7 @@ void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> pr
             SGLOGE("provider invalid in ffrt task");
             AuthResult fallback;
             fallback.SetMergedAuthStrategy(AuthStrategy::ALLOW);
-            NotifyAuthResult(resultCallback, fallback);
+            NotifyAuthResult(resultCallback, fallback, event.GetEventId());
             return;  // guard 析构自动 DecrementActiveRequest（provider 为 null 时 guard 内部判空跳过）
         }
         // 直接用 ctxPtr 作为 dispatch 的工作 ctx，避免 local ctx 与 ctxPtr 之间的字段搬运
@@ -572,7 +577,7 @@ void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> pr
             ctxPtr->mergedAuthStrategy = AuthStrategy::ALLOW;
             AuthResult result;
             BuildAuthResult(*ctxPtr, result);
-            NotifyAuthResult(resultCallback, result);
+            NotifyAuthResult(resultCallback, result, event.GetEventId());
             return;  // guard 析构自动 DecrementActiveRequest
         }
         // Client 收到 OnAuthEvent 后调用 SetAuthResult，seqnumShards_ 已在 RegisterNormalClient 中写入
@@ -581,7 +586,7 @@ void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> pr
         // wait + timeout + notify + cleanup（ctxPtr 持有 shared_ptr 保证 ctx 存活）
         AuthResult result;
         WaitForCompletion(ctxPtr, result, dispatchResult.seqnums, dispatchResult.clientIds);
-        NotifyAuthResult(resultCallback, result);
+        NotifyAuthResult(resultCallback, result, event.GetEventId());
         SGLOGI("async done, mergedStrategy=%{public}d",
             static_cast<int32_t>(result.GetMergedAuthStrategy()));
         // guard 析构自动 DecrementActiveRequest
@@ -596,12 +601,14 @@ int32_t AuthCoordinator::RequestAuthResult(AuthProviderSessionService *provider,
 {
     if (provider == nullptr || !provider->IsValid()) {
         SGLOGE("provider is null or invalid");
+        AuthEventStatistics::GetInstance().IncrementRecvRequestReject(event.GetEventId());
         return BAD_PARAM;
     }
     // per-provider 并发上限校验 + 计数原子化（M6: 每 Provider 上限 128）
     // CAS 消除 TOCTOU：避免多线程同时通过 check 后递增超限
     if (!provider->TryIncrementActiveRequest(MAX_AUTH_REQUEST_CONCURRENT_PER_PROVIDER)) {
         SGLOGE("per-provider request exceed limit, count=%{public}zu", provider->GetActiveRequestCount());
+        AuthEventStatistics::GetInstance().IncrementRecvRequestReject(event.GetEventId());
         return AUTH_REQUEST_EXCEED_LIMIT;
     }
     // P0-3: 查找 sptr 传给 ffrt 任务，避免裸指针在 provider 销毁后 UAF
@@ -612,6 +619,7 @@ int32_t AuthCoordinator::RequestAuthResult(AuthProviderSessionService *provider,
         if (iter == providerSessions_.end()) {
             SGLOGE("provider not found in sessions");
             provider->DecrementActiveRequest();  // 回滚已递增的计数
+            AuthEventStatistics::GetInstance().IncrementRecvRequestReject(event.GetEventId());
             return BAD_PARAM;
         }
         providerSptr = *iter;
@@ -705,6 +713,7 @@ void AuthCoordinator::RecordClientResult(RoutingContext &ctx, const std::string 
             ", strategy=%{public}d", ctx.eventId, clientId.c_str(), static_cast<int32_t>(strategy));
         return;
     }
+    AuthEventStatistics::GetInstance().IncrementReply(ctx.eventId);
     ctx.clientResults[clientId] = strategy;
     auto promiseIter = ctx.clientPromises.find(clientId);
     if (promiseIter != ctx.clientPromises.end() && promiseIter->second != nullptr &&
@@ -798,22 +807,24 @@ void AuthCoordinator::BuildAuthResult(RoutingContext &ctx, AuthResult &result)
 }
 
 // SA 聚合完成后回调通知 kit → kit 收到 AuthResult → 触发 Promise 或 std::function
-void AuthCoordinator::NotifyAuthResult(const sptr<IRemoteObject> &callback, const AuthResult &result)
+void AuthCoordinator::NotifyAuthResult(const sptr<IRemoteObject> &callback, const AuthResult &result,
+    int64_t eventId)
 {
     if (callback == nullptr) {
         SGLOGE("result callback is null");
         return;
     }
-    SGLOGI("notify auth result, mergedStrategy=%{public}d",
-        static_cast<int32_t>(result.GetMergedAuthStrategy()));
+    SGLOGI("notify auth result, eventId=%{public}" PRId64 ", mergedStrategy=%{public}d",
+        eventId, static_cast<int32_t>(result.GetMergedAuthStrategy()));
     auto proxy = iface_cast<IAuthResultCallback>(callback);
     if (proxy == nullptr) {
         SGLOGE("auth result callback proxy is null");
         return;
     }
     proxy->OnAuthResult(result);
-    SGLOGI("OnAuthResult sent, mergedStrategy=%{public}d, clientCount=%{public}zu",
-        static_cast<int32_t>(result.GetMergedAuthStrategy()), result.GetClientAuthResult().size());
+    AuthEventStatistics::GetInstance().IncrementNotifyResult(eventId);
+    SGLOGI("OnAuthResult sent, eventId=%{public}" PRId64 ", mergedStrategy=%{public}d, clientCount=%{public}zu",
+        eventId, static_cast<int32_t>(result.GetMergedAuthStrategy()), result.GetClientAuthResult().size());
 }
 
 std::vector<AuthClientInfo> AuthCoordinator::CollectClientInfos(const std::string &serviceId)

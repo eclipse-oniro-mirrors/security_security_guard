@@ -25,6 +25,9 @@
 #include "ffrt_inner.h"
 #include "security_guard_log.h"
 #include "data_statistics.h"
+#ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
+#include "auth_event_statistics.h"
+#endif
 
 namespace OHOS::Security::SecurityGuard {
 

@@ -15,6 +15,7 @@
 
 #include "risk_analysis_manager_service.h"
 
+#include <memory>
 #include <thread>
 #include <cinttypes>
 
@@ -44,7 +45,6 @@ namespace OHOS::Security::SecurityGuard {
 REGISTER_SYSTEM_ABILITY_BY_ID(RiskAnalysisManagerService, RISK_ANALYSIS_MANAGER_SA_ID, true);
 
 namespace {
-    constexpr int32_t TIMEOUT_REPLY = 15000;
     constexpr int32_t DELAY_TIME = 5000;
     constexpr const char* REQUEST_PERMISSION = "ohos.permission.securityguard.REQUEST_SECURITY_MODEL_RESULT";
     constexpr const char* QUERY_SECURITY_MODEL_RESULT_PERMISSION = "ohos.permission.QUERY_SECURITY_MODEL_RESULT";
@@ -56,6 +56,41 @@ namespace {
         {"StartSecurityModel", {QUERY_SECURITY_MODEL_RESULT_PERMISSION}},
     };
     typedef bool (*InitAllConfigFunc)();
+
+    // 单次请求的异步上下文：跨线程携带回调代理与打点事件到 ffrt 任务
+    struct ModelResultContext {
+        std::string devId;
+        uint32_t modelId { 0 };
+        ClassifyEvent event {};
+        sptr<IRiskAnalysisManagerCallback> proxy;
+    };
+
+    void CompleteModelResult(const std::shared_ptr<ModelResultContext> &context, std::string result)
+    {
+        context->event.status = result;
+        BigData::ReportClassifyEvent(context->event);
+        // 接口第三参为非 const 引用，按值传入保证可绑定
+        context->proxy->ResponseSecurityModelResult(context->devId, context->modelId, result);
+    }
+
+    void PushRiskAnalysisTask(uint32_t modelId, const std::string &param,
+        const std::shared_ptr<ModelResultContext> &context)
+    {
+        // 结果就绪即回调：模型慢则回调晚到、挂死则不回调（存量取舍一致，调用方 SDK 有本地超时兜底）
+        auto task = [modelId, param, context] {
+            SGLOGD("modelId=%{public}u", modelId);
+            std::string result;
+            if (std::count(MODELIDS.begin(), MODELIDS.end(), modelId) == 0) {
+                SGLOGE("model not support, no need to analyse, modelId=%{public}u", modelId);
+                result = UNKNOWN_STATUS;
+            } else {
+                result = ModelManager::GetInstance().GetResult(modelId, param);
+                SGLOGD("result is %{private}s", result.c_str());
+            }
+            CompleteModelResult(context, result);
+        };
+        ffrt::submit(task);
+    }
 }
 
 RiskAnalysisManagerService::RiskAnalysisManagerService(int32_t saId, bool runOnCreate)
@@ -128,52 +163,25 @@ ErrCode RiskAnalysisManagerService::RequestSecurityModelResult(const std::string
     const std::string &param, const sptr<IRemoteObject> &cb)
 {
     SGLOGD("enter RiskAnalysisManagerService RequestSecurityModelResult");
+    // 权限校验与调用方身份捕获必须在 IPC 线程完成；查询与回调移入 ffrt，不阻塞 IPC 线程。
+    // 返回码语义为受理结果，模型结果就绪即经 ResponseSecurityModelResult 回调送达
     int32_t ret = IsCallerHasApiPermission("RequestSecurityModelResult");
     if (ret != SUCCESS) {
         SGLOGE("permission err");
         return ret;
     }
-    ClassifyEvent event;
-    event.pid = IPCSkeleton::GetCallingPid();
-    event.time = SecurityGuardUtils::GetDate();
-    auto promise = std::make_shared<std::promise<std::string>>();
-    auto future = promise->get_future();
-    PushRiskAnalysisTask(modelId, param, promise);
-    std::chrono::milliseconds span(TIMEOUT_REPLY);
-    std::string result{};
-    if (future.wait_for(span) == std::future_status::timeout) {
-        SGLOGE("wait for result timeout");
-        ret = TIME_OUT;
-    } else {
-        result = future.get();
-        ret =  SUCCESS;
-    }
-    event.status = result;
-    BigData::ReportClassifyEvent(event);
     auto proxy = iface_cast<IRiskAnalysisManagerCallback>(cb);
     if (proxy == nullptr) {
         return NULL_OBJECT;
     }
-    proxy->ResponseSecurityModelResult(devId, modelId, result);
-    SGLOGD("get analysis result=%{private}s", result.c_str());
-    return ret;
-}
-
-void RiskAnalysisManagerService::PushRiskAnalysisTask(uint32_t modelId, std::string param,
-    std::shared_ptr<std::promise<std::string>> promise)
-{
-    auto task = [modelId, param, promise] {
-        SGLOGD("modelId=%{public}u", modelId);
-        if (std::count(MODELIDS.begin(), MODELIDS.end(), modelId) == 0) {
-            SGLOGE("model not support, no need to analyse, modelId=%{public}u", modelId);
-            promise->set_value(UNKNOWN_STATUS);
-            return;
-        }
-        std::string result = ModelManager::GetInstance().GetResult(modelId, param);
-        SGLOGD("result is %{private}s", result.c_str());
-        promise->set_value(result);
-    };
-    ffrt::submit(task);
+    auto context = std::make_shared<ModelResultContext>();
+    context->devId = devId;
+    context->modelId = modelId;
+    context->event.pid = IPCSkeleton::GetCallingPid();
+    context->event.time = SecurityGuardUtils::GetDate();
+    context->proxy = proxy;
+    PushRiskAnalysisTask(modelId, param, context);
+    return SUCCESS;
 }
 
 ErrCode RiskAnalysisManagerService::StartSecurityModel(uint32_t modelId, const std::string &param)

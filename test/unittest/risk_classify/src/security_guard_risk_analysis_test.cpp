@@ -14,6 +14,9 @@
  */
 #include "security_guard_risk_analysis_test.h"
 #include "gmock/gmock.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #define private public
 #define protected public
 #include "risk_analysis_manager_service.h"
@@ -41,10 +44,16 @@ public:
     {
     }
     int32_t GetObjectRefCount() { return 0; };
-    int SendRequest(uint32_t code, MessageParcel &data, MessageParcel &reply, MessageOption &option) { return 0; };
+    int SendRequest(uint32_t code, MessageParcel &data, MessageParcel &reply, MessageOption &option)
+    {
+        sendRequestCount.fetch_add(1);
+        return 0;
+    };
     bool AddDeathRecipient(const sptr<DeathRecipient> &recipient) { return true; };
     bool RemoveDeathRecipient(const sptr<DeathRecipient> &recipient) { return true; };
     int Dump(int fd, const std::vector<std::u16string> &args) { return 0; };
+    // 异步化验证：ResponseSecurityModelResult 经 proxy 发出的 SendRequest 计数
+    std::atomic<uint32_t> sendRequestCount { 0 };
 };
 }
 namespace OHOS::Security::SecurityGuardTest {
@@ -122,6 +131,36 @@ HWTEST_F(SecurityGuardRiskAnalysisTest, RequestSecurityModelResult02, TestSize.L
     sptr<IRemoteObject> obj(new(std::nothrow) MockRemoteObject());
     int32_t result = riskAnalysisManagerService.RequestSecurityModelResult("111", 3001000000, "test", obj);
     ASSERT_EQ(result, SUCCESS);
+}
+
+HWTEST_F(SecurityGuardRiskAnalysisTest, RequestSecurityModelResult03, TestSize.Level1) {
+    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken)
+        .WillRepeatedly(Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), GetTokenTypeFlag)
+        .WillRepeatedly(Return(AccessToken::TypeATokenTypeEnum::TOKEN_NATIVE));
+    // 异步化后：受理即返回 SUCCESS，分析在 ffrt 完成后经回调送达（SendRequest 到 MockRemoteObject）
+    sptr<MockRemoteObject> obj(new(std::nothrow) MockRemoteObject());
+    int32_t result = riskAnalysisManagerService.RequestSecurityModelResult("111", 3001000000, "test", obj);
+    ASSERT_EQ(result, SUCCESS);
+    for (int32_t i = 0; i < 100 && obj->sendRequestCount.load() == 0; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10)); // 最多等 1s 回调送达
+    }
+    EXPECT_GE(obj->sendRequestCount.load(), 1U);
+}
+
+HWTEST_F(SecurityGuardRiskAnalysisTest, RequestSecurityModelResult04, TestSize.Level1) {
+    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken)
+        .WillRepeatedly(Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), GetTokenTypeFlag)
+        .WillRepeatedly(Return(AccessToken::TypeATokenTypeEnum::TOKEN_NATIVE));
+    // 不支持的 modelId 走快路径（UNKNOWN_STATUS），同样经异步回调送达空打点后回调
+    sptr<MockRemoteObject> obj(new(std::nothrow) MockRemoteObject());
+    int32_t result = riskAnalysisManagerService.RequestSecurityModelResult("111", 111, "test", obj);
+    ASSERT_EQ(result, SUCCESS);
+    for (int32_t i = 0; i < 100 && obj->sendRequestCount.load() == 0; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10)); // 最多等 1s 回调送达
+    }
+    EXPECT_GE(obj->sendRequestCount.load(), 1U);
 }
 
 HWTEST_F(SecurityGuardRiskAnalysisTest, StartSecurityModel, TestSize.Level1) {

@@ -38,7 +38,6 @@ public:
     void OnRemoveSystemAbility(int32_t systemAbilityId, const std::string& deviceId) override;
 
 private:
-    void PushRiskAnalysisTask(uint32_t modelId, std::string param, std::shared_ptr<std::promise<std::string>> promise);
     int32_t IsCallerHasApiPermission(const std::string &api);
 };
 } // namespace OHOS::Security::SecurityGuard
