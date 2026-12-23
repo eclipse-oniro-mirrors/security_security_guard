@@ -182,6 +182,10 @@ void DataStatistics::RunLoop()
         // 与框架侧计数在同一窗口合并为单行打印，窗口天然对齐
         std::unordered_map<int64_t, uint64_t> collectRecv = PullCollectorStats();
         (void)ReportWindow(collectRecv);
+#ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
+        // 阻断框架按 eventId 增量（复用 DataStatistics 线程，不另起线程）
+        AuthEventStatistics::GetInstance().DumpAndReset();
+#endif
     }
 }
 } // namespace OHOS::Security::SecurityGuard
