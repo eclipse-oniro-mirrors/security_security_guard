@@ -403,6 +403,43 @@ HWTEST_F(AuthCoordinatorTest, RemoveProviderValid001, TestSize.Level0)
     EXPECT_FALSE(provider->IsValid());
 }
 
+// ============== Destroy 与死亡回调双路径回归（take-once 幂等） ==============
+// 回归场景: Destroy IPC 线程与 binder 死亡通知线程并发清理同一 provider 的 deathRecipient_。
+// 修复前两条路径各自无锁置空（double-DecRef）可致 recipient 提前析构（UAF/SA 崩溃）；
+// 修复后置空为取走（TakeDeathRecipient），任一顺序下成员槽位的强引用只递减一次。
+// 单测以两路径交替到达模拟并发时序，校验第二次清理拿到空、重复清理无害。
+HWTEST_F(AuthCoordinatorTest, DestroyThenRemoveProviderIdempotent001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7500, 7500, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    sptr<AuthProviderSessionService> providerSptr = provider;
+    coordinator.DestroyAuthProvider(provider);  // Destroy 先取走 recipient 并摘除注册
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    coordinator.RemoveProvider(providerSptr);  // 死亡回调随后到达：Take 只会得到空
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    EXPECT_FALSE(provider->IsValid());
+    coordinator.DestroyAuthProvider(provider);  // 再来一次 Destroy：集合中已无，无害早退
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+}
+
+HWTEST_F(AuthCoordinatorTest, RemoveProviderThenDestroyIdempotent001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7510, 7510, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    sptr<AuthProviderSessionService> providerSptr = provider;
+    coordinator.RemoveProvider(providerSptr);  // 死亡回调先清理：取走 recipient
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    coordinator.DestroyAuthProvider(provider);  // Destroy 随后到达：集合已无此 provider，早退
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    EXPECT_FALSE(provider->IsValid());
+}
+
 // ============== NotifyDegradedClient ==============
 
 HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientProxyNull001, TestSize.Level0)

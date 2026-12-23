@@ -141,6 +141,7 @@ int32_t AuthCoordinator::CreateAuthProvider(pid_t callerPid, int32_t callerUid,
         return BAD_PARAM;
     }
     sptr<AuthProviderSessionService> provider {};
+    sptr<AuthProviderSessionDeathRecipient> recipient {};
     {
         std::lock_guard<ffrt::mutex> lock(mutex_);
         int32_t code = CheckProviderQuotaLocked(callerPid);
@@ -158,16 +159,24 @@ int32_t AuthCoordinator::CreateAuthProvider(pid_t callerPid, int32_t callerUid,
             SGLOGE("new provider fail");
             return AUTH_PROVIDER_INTERNAL_ERROR;
         }
+        // 持锁创建并挂接 recipient 后再入集合：保证集合内的 provider 一律已带 recipient，
+        // 消除"已入集合但成员未设置"的发布窗口（销毁路径并发 Take/Get 时不会读到空）
+        recipient = new (std::nothrow) AuthProviderSessionDeathRecipient(provider);
+        if (recipient == nullptr) {
+            SGLOGE("new death recipient fail");
+            return AUTH_PROVIDER_INTERNAL_ERROR;
+        }
+        provider->SetDeathRecipient(recipient);
         providerSessions_.insert(provider);
     }
-    sptr<AuthProviderSessionDeathRecipient> recipient = new (std::nothrow) AuthProviderSessionDeathRecipient(provider);
-    if (recipient == nullptr || !callback->AddDeathRecipient(recipient)) {
+    // AddDeathRecipient 涉及 binder 注册，放锁外执行；失败则回滚会话与成员引用
+    if (!callback->AddDeathRecipient(recipient)) {
         SGLOGE("add death recipient fail");
         std::lock_guard<ffrt::mutex> lock(mutex_);
         RemoveProviderLocked(provider);
+        provider->TakeDeathRecipient();
         return AUTH_PROVIDER_INTERNAL_ERROR;
     }
-    provider->SetDeathRecipient(recipient);
     providerRemote = provider;
     SGLOGI("create auth provider success, serviceId=%{public}s, pid=%{private}d",
         serviceId.c_str(), static_cast<int32_t>(callerPid));
@@ -184,7 +193,6 @@ void AuthCoordinator::DestroyAuthProvider(AuthProviderSessionService *provider)
     }
     SGLOGI("DestroyAuthProvider, serviceId=%{public}s, pid=%{private}d", provider->GetServiceId().c_str(),
         static_cast<int32_t>(provider->GetPid()));
-    // 先 RemoveDeathRecipient 再从集合移除，避免移除后 provider 析构导致 use-after-free
     sptr<AuthProviderSessionService> keepAlive = nullptr;
     {
         std::lock_guard<ffrt::mutex> lock(mutex_);
@@ -197,12 +205,13 @@ void AuthCoordinator::DestroyAuthProvider(AuthProviderSessionService *provider)
         (*iter)->MarkInvalid();
         RemoveProviderLocked(*iter);
     }
-    if (keepAlive->GetCallback() != nullptr && keepAlive->GetDeathRecipient() != nullptr) {
-        keepAlive->GetCallback()->RemoveDeathRecipient(keepAlive->GetDeathRecipient());
+    // 先 Take（take-once）再摘除注册：与 OnRemoteDied→RemoveProvider 并发时仅一方能取到非空
+    // recipient，成员槽位的强引用只递减一次，避免 double-DecRef 使 recipient 提前析构（UAF）
+    sptr<IRemoteObject> callback = keepAlive->GetCallback();
+    sptr<IRemoteObject::DeathRecipient> recipient = keepAlive->TakeDeathRecipient();
+    if (callback != nullptr && recipient != nullptr) {
+        callback->RemoveDeathRecipient(recipient);
     }
-    // P1-1: 断开 Provider 与 DeathRecipient 的循环引用，防止内存泄漏
-    // provider 持 sptr<DeathRecipient>，DeathRecipient 持 sptr<provider>，不显式断开则两者无法析构
-    keepAlive->ClearDeathRecipient();
     SGLOGI("destroy auth provider success, pid=%{private}d", static_cast<int32_t>(keepAlive->GetPid()));
     // provider 销毁只影响自己，不通知其他 provider
 }
@@ -218,8 +227,9 @@ void AuthCoordinator::RemoveProvider(const sptr<AuthProviderSessionService> &pro
         provider->MarkInvalid();
         RemoveProviderLocked(provider);
     }
-    // P1-1: 死亡回调路径同样需断开循环引用
-    provider->ClearDeathRecipient();
+    // 取走强引用，由返回的临时 sptr 析构统一递减：与 Destroy 路径并发时仅一方取到非空值，
+    // 成员槽位只递减一次（take-once）；recipient 持 provider 为 wptr，不存在循环引用
+    provider->TakeDeathRecipient();
     // provider 死亡只影响自己，不通知其他 provider
 }
 

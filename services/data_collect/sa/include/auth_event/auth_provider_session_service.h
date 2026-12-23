@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <string>
 
+#include "ffrt.h"
+#include "ffrt_inner.h"
 #include "auth_provider_session_stub.h"
 #include "iremote_object.h"
 #include "nocopyable.h"
@@ -43,10 +45,28 @@ public:
     // 原子读写：MarkInvalid 在协调者锁内调用，入口路径与 ffrt 任务存在锁外读
     bool IsValid() const { return valid_.load(); }
     void MarkInvalid() { valid_.store(false); }
-    void SetDeathRecipient(const sptr<IRemoteObject::DeathRecipient> &recipient) { deathRecipient_ = recipient; }
-    sptr<IRemoteObject::DeathRecipient> GetDeathRecipient() const { return deathRecipient_; }
-    // P1-1: 断开 Provider 与 DeathRecipient 的循环引用，防止内存泄漏
-    void ClearDeathRecipient() { deathRecipient_ = nullptr; }
+    // deathRecipient_ 并发契约：Set 仅在创建路径（协调者锁内）调用；Get/Take 在销毁路径调用，
+    // 而 Destroy IPC 线程与 binder 死亡通知线程可并发到达，故用 deathRecipientMutex_ 互斥访问
+    void SetDeathRecipient(const sptr<IRemoteObject::DeathRecipient> &recipient)
+    {
+        std::lock_guard<ffrt::mutex> lock(deathRecipientMutex_);
+        deathRecipient_ = recipient;
+    }
+    sptr<IRemoteObject::DeathRecipient> GetDeathRecipient() const
+    {
+        std::lock_guard<ffrt::mutex> lock(deathRecipientMutex_);
+        return deathRecipient_;
+    }
+    // 取走并置空（take-once）：并发清理路径下仅一个线程能取到非空引用，成员槽位的强引用
+    // 恰好递减一次。若两条路径各自直接置空（sptr 赋值非原子：load 旧值 + DecRef + store），
+    // double-DecRef 会使 recipient 提前析构，binder 注册表/临时 sptr 随后访问即 UAF（SA 崩溃）
+    sptr<IRemoteObject::DeathRecipient> TakeDeathRecipient()
+    {
+        std::lock_guard<ffrt::mutex> lock(deathRecipientMutex_);
+        sptr<IRemoteObject::DeathRecipient> recipient = deathRecipient_;
+        deathRecipient_ = nullptr;
+        return recipient;
+    }
 
     // per-provider 并发请求计数（M6: 每 Provider 上限 128）
     size_t GetActiveRequestCount() const { return activeRequestCount_.load(); }
@@ -77,6 +97,7 @@ private:
     std::string serviceId_ {};
     sptr<IRemoteObject> callback_ {};
     std::atomic<bool> valid_ {true};  // 原子：锁内写、入口路径/ffrt 任务锁外读
+    mutable ffrt::mutex deathRecipientMutex_ {};  // 保护 deathRecipient_ 并发读写（Destroy/死亡通知双路径）
     sptr<IRemoteObject::DeathRecipient> deathRecipient_ {};
     std::atomic<size_t> activeRequestCount_ {0};  // per-provider 并发请求计数
 };
