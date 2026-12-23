@@ -20,6 +20,7 @@
 #include "directory_ex.h"
 #include "file_ex.h"
 #include "gmock/gmock.h"
+#include "ipc_skeleton.h"
 #include "system_ability_definition.h"
 
 #include "security_guard_define.h"
@@ -47,11 +48,21 @@ namespace OHOS {
         Security::AccessToken::TokenIdKit::instance_ = nullptr;
     ffrt::mutex Security::AccessToken::AccessTokenKit::mutex_ {};
     ffrt::mutex Security::AccessToken::TokenIdKit::mutex_ {};
-    constexpr char PERMISSION[] = "ohos.permission.securityguard.REQUEST_SECURITY_EVENT_INFO";
 }
 
 namespace OHOS::Security::SecurityCollectorTest {
 SecurityCollectorManagerService g_service(SECURITY_COLLECTOR_MANAGER_SA_ID, true);
+// uid 白名单测试辅助：静态白名单，逐用例显式注入/清空，保证与用例执行顺序无关
+void AllowCallingUid()
+{
+    SecurityCollectorManagerService::allowedUids.push_back(IPCSkeleton::GetCallingUid());
+}
+
+void ResetAllowedUids()
+{
+    SecurityCollectorManagerService::allowedUids.clear();
+}
+
 void SecurityCollectorTest::SetUpTestCase()
 {
 }
@@ -132,34 +143,12 @@ HWTEST_F(SecurityCollectorTest, GetAppName05, TestSize.Level1)
     EXPECT_EQ(SecurityCollectorManagerService::GetAppName(), "");
 }
 
-HWTEST_F(SecurityCollectorTest, HasPermission01, TestSize.Level1)
-{
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
-    EXPECT_EQ(SecurityCollectorManagerService::HasPermission(PERMISSION), SecurityCollector::ErrorCode::NO_PERMISSION);
-}
-
-HWTEST_F(SecurityCollectorTest, HasPermission02, TestSize.Level1)
-{
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
-    EXPECT_EQ(SecurityCollectorManagerService::HasPermission(PERMISSION), SecurityCollector::ErrorCode::SUCCESS);
-}
-
-HWTEST_F(SecurityCollectorTest, HasPermission03, TestSize.Level1)
-{
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
-    EXPECT_EQ(SecurityCollectorManagerService::HasPermission(PERMISSION), SecurityCollector::ErrorCode::SUCCESS);
-}
-
 HWTEST_F(SecurityCollectorTest, Subscribe01, TestSize.Level1)
 {
     SecurityCollectorSubscribeInfo subscribeInfo{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
+    ResetAllowedUids();
     EXPECT_EQ(g_service.Subscribe(subscribeInfo, obj), SecurityCollector::ErrorCode::NO_PERMISSION);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 }
@@ -168,8 +157,7 @@ HWTEST_F(SecurityCollectorTest, Unsubscribe01, TestSize.Level1)
 {
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
+    ResetAllowedUids();
     EXPECT_EQ(g_service.Unsubscribe(obj), SecurityCollector::ErrorCode::NO_PERMISSION);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 }
@@ -179,8 +167,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStart01, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
+    ResetAllowedUids();
     EXPECT_EQ(g_service.CollectorStart(info, obj), SecurityCollector::ErrorCode::NO_PERMISSION);
 }
 
@@ -189,8 +176,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStart02, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), GetCollectorType).WillOnce(Return(SecurityCollector::ErrorCode::FAILED));
     EXPECT_EQ(g_service.CollectorStart(info, obj), SecurityCollector::ErrorCode::BAD_PARAM);
 }
@@ -200,8 +186,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStart03, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), GetCollectorType).WillOnce([] (int64_t eventId, int32_t& collectorType) {
         collectorType = 0;
         return SecurityCollector::ErrorCode::SUCCESS;
@@ -214,8 +199,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStart04, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), GetCollectorType).WillOnce([] (int64_t eventId, int32_t& collectorType) {
         collectorType = 1;
         return SecurityCollector::ErrorCode::SUCCESS;
@@ -232,8 +216,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStart05, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), GetCollectorType).WillOnce([] (int64_t eventId, int32_t& collectorType) {
         collectorType = 1;
         return SecurityCollector::ErrorCode::SUCCESS;
@@ -254,8 +237,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStart06, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), GetCollectorType).WillOnce([] (int64_t eventId, int32_t& collectorType) {
         collectorType = 1;
         return SecurityCollector::ErrorCode::SUCCESS;
@@ -276,8 +258,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStop01, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
+    ResetAllowedUids();
     EXPECT_EQ(g_service.CollectorStop(info, obj), SecurityCollector::ErrorCode::NO_PERMISSION);
 }
 
@@ -286,8 +267,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStop02, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), GetTokenTypeFlag).WillOnce(
         Return(AccessToken::ATokenTypeEnum::TOKEN_HAP));
     EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), GetHapTokenInfo).WillOnce(
@@ -300,8 +280,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStop03, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), GetTokenTypeFlag).WillOnce(
         Return(AccessToken::ATokenTypeEnum::TOKEN_NATIVE));
     EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), GetNativeTokenInfo).WillOnce(
@@ -318,8 +297,7 @@ HWTEST_F(SecurityCollectorTest, CollectorStop04, TestSize.Level1)
     SecurityCollectorSubscribeInfo info{};
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
     EXPECT_TRUE(obj != nullptr);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_EQ(g_service.CollectorStop(info, obj), SecurityCollector::ErrorCode::FAILED);
 }
 
@@ -394,8 +372,7 @@ HWTEST_F(SecurityCollectorTest, QuerySecurityEvent01, TestSize.Level1)
 {
     std::vector<SecurityEventRuler> rulers{};
     std::vector<SecurityEvent> events{};
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
+    ResetAllowedUids();
     EXPECT_EQ(g_service.QuerySecurityEvent(rulers, events), SecurityCollector::ErrorCode::NO_PERMISSION);
 }
 
@@ -403,8 +380,7 @@ HWTEST_F(SecurityCollectorTest, QuerySecurityEvent02, TestSize.Level1)
 {
     std::vector<SecurityEventRuler> rulers{};
     std::vector<SecurityEvent> events{};
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), QuerySecurityEvent).WillOnce(
         Return(OHOS::Security::SecurityGuard::FAILED));
     EXPECT_EQ(g_service.QuerySecurityEvent(rulers, events), SecurityCollector::ErrorCode::READ_ERR);
@@ -414,8 +390,7 @@ HWTEST_F(SecurityCollectorTest, QuerySecurityEvent03, TestSize.Level1)
 {
     std::vector<SecurityEventRuler> rulers{};
     std::vector<SecurityEvent> events{};
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), QuerySecurityEvent).WillRepeatedly(Return(
         OHOS::Security::SecurityGuard::SUCCESS));
     EXPECT_EQ(g_service.QuerySecurityEvent(rulers, events), SecurityCollector::ErrorCode::SUCCESS);
@@ -539,8 +514,7 @@ HWTEST_F(SecurityCollectorTest, TestOnRemoteRequestWithCmd05, TestSize.Level1)
 
     data.WriteInterfaceToken(ISecurityCollectorManager::GetDescriptor());
     data.WriteRemoteObject(callback);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     int32_t result =
         g_service.OnRemoteRequest(SecurityCollectorManagerService::CMD_COLLECTOR_UNSUBCRIBE, data, reply, option);
     EXPECT_EQ(result, SecurityCollector::ErrorCode::FAILED);
@@ -705,8 +679,7 @@ HWTEST_F(SecurityCollectorTest, QuerySecurityEventBatch01, TestSize.Level1)
     std::vector<SecurityEventRuler> rulers{};
     std::vector<SecurityEvent> events{};
     std::vector<int64_t> failedEventIds;
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_DENIED));
+    ResetAllowedUids();
     EXPECT_EQ(g_service.QuerySecurityEventBatch(rulers, events, failedEventIds),
         SecurityCollector::ErrorCode::NO_PERMISSION);
 }
@@ -716,8 +689,7 @@ HWTEST_F(SecurityCollectorTest, QuerySecurityEventBatch02, TestSize.Level1)
     std::vector<SecurityEventRuler> rulers{};
     std::vector<SecurityEvent> events{};
     std::vector<int64_t> failedEventIds;
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), QuerySecurityEventBatch).WillOnce(
         Return(OHOS::Security::SecurityGuard::FAILED));
     EXPECT_NE(g_service.QuerySecurityEventBatch(rulers, events, failedEventIds),
@@ -729,8 +701,7 @@ HWTEST_F(SecurityCollectorTest, QuerySecurityEventBatch03, TestSize.Level1)
     std::vector<SecurityEventRuler> rulers{};
     std::vector<SecurityEvent> events{};
     std::vector<int64_t> failedEventIds;
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), QuerySecurityEventBatch).WillOnce(Return(
         OHOS::Security::SecurityGuard::SUCCESS));
     EXPECT_EQ(g_service.QuerySecurityEventBatch(rulers, events, failedEventIds),
@@ -758,8 +729,7 @@ HWTEST_F(SecurityCollectorTest, HandleSecurityEventQueryBatchCmd02, TestSize.Lev
     data.WriteUint32(1);
     SecurityEventRuler ruler(11111);
     data.WriteParcelable(&ruler);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), QuerySecurityEventBatch).WillOnce(Return(
         OHOS::Security::SecurityGuard::SUCCESS));
     int32_t result = g_service.OnRemoteRequest(
@@ -812,8 +782,7 @@ HWTEST_F(SecurityCollectorTest, HandleSecurityEventQueryBatchCmd06, TestSize.Lev
     data.WriteInterfaceToken(ISecurityCollectorManager::GetDescriptor());
     data.WriteUint32(1);
     data.WriteParcelable(&ruler);
-    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken).WillOnce(
-        Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    AllowCallingUid();
     EXPECT_CALL(DataCollection::GetInstance(), QuerySecurityEventBatch).WillOnce(
         [](const std::vector<SecurityEventRuler> &rulers,
         std::vector<SecurityEvent> &events, std::vector<int64_t> &failedEventIds) {

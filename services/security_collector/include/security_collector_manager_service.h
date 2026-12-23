@@ -17,6 +17,7 @@
 #define SECURITY_GUARD_SECURITY_COLLECTOR_MANAGER_SERVICE_H
 
 #include <mutex>
+#include <vector>
 #include "nocopyable.h"
 #include "system_ability.h"
 #include "ffrt.h"
@@ -62,7 +63,10 @@ private:
     int32_t CollectorStartInner(const std::string &appName,
         const SecurityCollectorSubscribeInfo &subscribeInfo, const Event &event);
     static std::string GetAppName();
-    static int32_t HasPermission(const std::string &permission);
+    // 接口调用方 uid 白名单校验（替代原 token 权限校验）：GetCallingUid 命中白名单才放行
+    static bool IsCallerAllowed();
+    // uid 白名单：空清单占位（当前拒绝所有调用方，补值即生效）
+    static std::vector<int32_t> allowedUids;
     bool SetDeathRecipient(const sptr<IRemoteObject> &remote);
     void UnsetDeathRecipient(const sptr<IRemoteObject> &remote);
     bool CleanSubscriber(const sptr<IRemoteObject> &remote);

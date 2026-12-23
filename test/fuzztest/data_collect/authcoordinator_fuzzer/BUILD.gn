@@ -100,20 +100,18 @@ ohos_fuzztest("AuthCoordinatorFuzzTest") {
     "${sg_root_dir}/frameworks/common/collector/src/security_collector_subscribe_info.cpp",
     "auth_coordinator_fuzzer.cpp",
   ]
-  if (security_guard_auth_event_enable) {
-    defines += [ "SECURITY_GUARD_AUTH_EVENT_ENABLE" ]
-    sources += [
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_callback_proxy.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_reporter.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_session_service.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_statistics.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_subscribe_manager.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_coordinator.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_result_callback_proxy.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_provider_session_service.cpp",
-      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_provider_callback_proxy.cpp",
-    ]
-  }
+  defines += [ "SECURITY_GUARD_AUTH_EVENT_ENABLE" ]
+  sources += [
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_callback_proxy.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_reporter.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_session_service.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_statistics.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_subscribe_manager.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_coordinator.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_result_callback_proxy.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_provider_session_service.cpp",
+    "${sg_root_dir}/services/data_collect/sa/auth_event/auth_provider_callback_proxy.cpp",
+  ]
 
   deps = [
     "${sg_root_dir}/frameworks/common/collector:libsg_collector_sdk",
@@ -123,12 +121,10 @@ ohos_fuzztest("AuthCoordinatorFuzzTest") {
     "${sg_root_dir}/services/config_manager:sg_config_manager",
     "${sg_root_dir}/services/data_collect:sg_collect_service_database",
     "${sg_root_dir}/services/data_collect/idl:data_collect_manager_idl_sa_stub",
+    "${sg_root_dir}/services/data_collect/idl:auth_event_session_sa_stub",
+    "${sg_root_dir}/services/data_collect/idl:auth_provider_session_sa_stub",
     "${sg_root_dir}/services/risk_classify/model_manager:sg_model_manager_stamp",
   ]
-  if (security_guard_auth_event_enable) {
-    deps += [ "${sg_root_dir}/services/data_collect/idl:auth_event_session_sa_stub" ]
-    deps += [ "${sg_root_dir}/services/data_collect/idl:auth_provider_session_sa_stub" ]
-  }
   external_deps = [
     "access_token:libaccesstoken_sdk",
     "access_token:libtokenid_sdk",
