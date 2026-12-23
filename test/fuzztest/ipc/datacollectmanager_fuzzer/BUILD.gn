@@ -97,6 +97,7 @@ ohos_fuzztest("DataCollectManagerFuzzTest") {
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_callback_proxy.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_reporter.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_session_service.cpp",
+      "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_statistics.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_event_subscribe_manager.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_coordinator.cpp",
       "${sg_root_dir}/services/data_collect/sa/auth_event/auth_result_callback_proxy.cpp",

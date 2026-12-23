@@ -23,6 +23,9 @@
 #include "ffrt_inner.h"
 #include "security_guard_log.h"
 #include "data_statistics.h"
+#ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
+#include "auth_event_statistics.h"
+#endif
 
 namespace OHOS::Security::SecurityGuard {
 
@@ -106,21 +109,27 @@ void DataStatistics::RunLoop()
             break;
         }
 
-        // 按 eventId 增量（打印后 reset 为 0，下一周期统计增量）
-        std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
-        for (auto &[eventId, stats] : eventStatsMap_) {
-            uint64_t recv = stats->recvCount.exchange(0);
-            uint64_t tokenDrop = stats->tokenDropCount.exchange(0);
-            uint64_t queueDrop = stats->queueDropCount.exchange(0);
-            uint64_t publish = stats->publishCount.exchange(0);
-            if (recv == 0 && tokenDrop == 0 && queueDrop == 0 && publish == 0) {
-                continue;  // 只打印非全零的 eventId
+        // 审计事件按 eventId 增量（打印后 reset 为 0，下一周期统计增量）
+        {
+            std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
+            for (auto &[eventId, stats] : eventStatsMap_) {
+                uint64_t recv = stats->recvCount.exchange(0);
+                uint64_t tokenDrop = stats->tokenDropCount.exchange(0);
+                uint64_t queueDrop = stats->queueDropCount.exchange(0);
+                uint64_t publish = stats->publishCount.exchange(0);
+                if (recv == 0 && tokenDrop == 0 && queueDrop == 0 && publish == 0) {
+                    continue;  // 只打印非全零的 eventId
+                }
+                SGLOGI("EventStats eventId=%{public}" PRId64 " recv=%{public}" PRIu64
+                       " tokenDrop=%{public}" PRIu64 " queueDrop=%{public}" PRIu64
+                       " publish=%{public}" PRIu64,
+                       eventId, recv, tokenDrop, queueDrop, publish);
             }
-            SGLOGI("EventStats eventId=%{public}" PRId64 " recv=%{public}" PRIu64
-                   " tokenDrop=%{public}" PRIu64 " queueDrop=%{public}" PRIu64
-                   " publish=%{public}" PRIu64,
-                   eventId, recv, tokenDrop, queueDrop, publish);
         }
+#ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
+        // 阻断框架按 eventId 增量（复用 DataStatistics 线程，不另起线程）
+        AuthEventStatistics::GetInstance().DumpAndReset();
+#endif
     }
 }
 } // namespace OHOS::Security::SecurityGuard
