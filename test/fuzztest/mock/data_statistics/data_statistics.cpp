@@ -46,6 +46,10 @@ void DataStatistics::IncrementPublish(int64_t eventId)
 {
 }
 
+void DataStatistics::SetCollectorStatsProvider(std::function<std::unordered_map<int64_t, uint64_t>()> provider)
+{
+}
+
 DataStatistics::DataStatistics()
 {}
 

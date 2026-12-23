@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "tool": "mock-codecheck",
+  "source": "/home/wangyi/.config/opencode/skills/task-dev/scripts/mock_codecheck.py",
+  "mode": "mock",
+  "task_id": "T3",
+  "validated_code_digest": "sha256:109fed59ad0ef52ba94605f5cb25e12c9a4d39befa682a7d2d64d1920d1bb0c9",
+  "command": "python3 /home/wangyi/.config/opencode/skills/task-dev/scripts/mock_codecheck.py --report /home/wangyi/code/base/security/security_guard/.sdd/SR20261215100001/.context/t3-codecheck-native-report.json",
+  "exit_code": 0,
+  "verdict": "pass",
+  "native_report_ref": "/home/wangyi/code/base/security/security_guard/.sdd/SR20261215100001/.context/t3-codecheck-native-report.json"
+}

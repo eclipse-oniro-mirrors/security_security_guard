@@ -18,6 +18,8 @@
 #include <cinttypes>
 #include <chrono>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include "ffrt.h"
 #include "ffrt_inner.h"
@@ -80,6 +82,73 @@ void DataStatistics::IncrementPublish(int64_t eventId)
     }
 }
 
+void DataStatistics::SetCollectorStatsProvider(std::function<std::unordered_map<int64_t, uint64_t>()> provider)
+{
+    std::lock_guard<ffrt::mutex> lock(mutex_);
+    collectorStatsProvider_ = provider;
+}
+
+std::unordered_map<int64_t, uint64_t> DataStatistics::PullCollectorStats()
+{
+    if (collectorStatsProvider_ == nullptr) {
+        return {};
+    }
+    return collectorStatsProvider_();
+}
+
+std::map<int64_t, DataStatistics::WindowStats> DataStatistics::SnapshotWindow(
+    const std::unordered_map<int64_t, uint64_t> &collectRecv)
+{
+    std::map<int64_t, WindowStats> windows {};
+    std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
+    // eventId 升序并集：仅采集器侧有增量的 eventId 也纳入（recv=0，采集器收到而框架没收到的关键场景）
+    std::set<int64_t> eventIds;
+    for (const auto &item : eventStatsMap_) {
+        eventIds.insert(item.first);
+    }
+    for (const auto &item : collectRecv) {
+        if (item.second != 0) {
+            eventIds.insert(item.first);
+        }
+    }
+    for (int64_t eventId : eventIds) {
+        WindowStats window {};
+        auto it = eventStatsMap_.find(eventId);
+        if (it != eventStatsMap_.end()) {
+            window.recv = it->second->recvCount.exchange(0);
+            window.tokenDrop = it->second->tokenDropCount.exchange(0);
+            window.queueDrop = it->second->queueDropCount.exchange(0);
+            window.publish = it->second->publishCount.exchange(0);
+        }
+        auto collectIt = collectRecv.find(eventId);
+        if (collectIt != collectRecv.end()) {
+            window.collectRecv = collectIt->second;
+        }
+        if (window.recv == 0 && window.collectRecv == 0 && window.tokenDrop == 0
+            && window.queueDrop == 0 && window.publish == 0) {
+            continue;
+        }
+        windows[eventId] = window;
+    }
+    return windows;
+}
+
+std::map<int64_t, std::string> DataStatistics::ReportWindow(
+    const std::unordered_map<int64_t, uint64_t> &collectRecv)
+{
+    std::map<int64_t, WindowStats> windows = SnapshotWindow(collectRecv);
+    std::map<int64_t, std::string> lines {};
+    for (const auto &[eventId, window] : windows) {
+        std::stringstream ss;
+        ss << "EventStats eventId=" << eventId << " collectRecv=" << window.collectRecv
+            << " recv=" << window.recv << " tokenDrop=" << window.tokenDrop
+            << " queueDrop=" << window.queueDrop << " publish=" << window.publish;
+        lines[eventId] = ss.str();
+        SGLOGI("%{public}s", lines[eventId].c_str());
+    }
+    return lines;
+}
+
 DataStatistics::DataStatistics()
 {
     running_ = true;
@@ -109,23 +178,10 @@ void DataStatistics::RunLoop()
             break;
         }
 
-        // 审计事件按 eventId 增量（打印后 reset 为 0，下一周期统计增量）
-        {
-            std::lock_guard<ffrt::mutex> statsLock(statsMutex_);
-            for (auto &[eventId, stats] : eventStatsMap_) {
-                uint64_t recv = stats->recvCount.exchange(0);
-                uint64_t tokenDrop = stats->tokenDropCount.exchange(0);
-                uint64_t queueDrop = stats->queueDropCount.exchange(0);
-                uint64_t publish = stats->publishCount.exchange(0);
-                if (recv == 0 && tokenDrop == 0 && queueDrop == 0 && publish == 0) {
-                    continue;  // 只打印非全零的 eventId
-                }
-                SGLOGI("EventStats eventId=%{public}" PRId64 " recv=%{public}" PRIu64
-                       " tokenDrop=%{public}" PRIu64 " queueDrop=%{public}" PRIu64
-                       " publish=%{public}" PRIu64,
-                       eventId, recv, tokenDrop, queueDrop, publish);
-            }
-        }
+        // 打印前先经 provider 拉取采集器增量（调用时仅持 mutex_，不持 statsMutex_），
+        // 与框架侧计数在同一窗口合并为单行打印，窗口天然对齐
+        std::unordered_map<int64_t, uint64_t> collectRecv = PullCollectorStats();
+        (void)ReportWindow(collectRecv);
 #ifdef SECURITY_GUARD_AUTH_EVENT_ENABLE
         // 阻断框架按 eventId 增量（复用 DataStatistics 线程，不另起线程）
         AuthEventStatistics::GetInstance().DumpAndReset();

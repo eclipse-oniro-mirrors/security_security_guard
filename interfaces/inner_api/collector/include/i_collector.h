@@ -16,6 +16,9 @@
 #ifndef SECURITY_COLLECTOR_NOTIFIER_H
 #define SECURITY_COLLECTOR_NOTIFIER_H
 
+#include <cstdint>
+#include <unordered_map>
+
 #include "i_collector_fwk.h"
 #include "security_event.h"
 #include "security_event_ruler.h"
@@ -31,6 +34,10 @@ public:
     virtual int BatchQuery(const std::vector<SecurityEventRuler> &rulers,
         std::vector<SecurityEvent> &events, std::vector<int64_t> &failedEventIds);
     virtual int IsStartWithSub();
+    // 采集器收包统计拉取（拉模式）：返回自上次拉取以来的 eventId 收包增量并清零。
+    // 默认空实现保证未接入统计的采集器零成本兼容；FetchAndReset 语义要求同一实例每窗口至多调用一次，
+    // 宿主按 ICollector 实例指针去重，实现方须保证 GetCollector 工厂返回稳定实例，否则统计将静默丢失
+    virtual std::unordered_map<int64_t, uint64_t> CollectStats() { return {}; }
 };
 } // namespace OHOS::Security::SecurityCollector
 #endif // SECURITY_COLLECTOR_NOTIFIER_H

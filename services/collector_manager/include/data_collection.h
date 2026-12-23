@@ -16,6 +16,7 @@
 #ifndef DATA_COLLECTION_H
 #define DATA_COLLECTION_H
 
+#include <cstdint>
 #include <fstream>
 #include <mutex>
 #include <unordered_map>
@@ -44,6 +45,7 @@ public:
     int32_t QuerySecurityEvent(const std::vector<SecurityEventRuler> &rulers, std::vector<SecurityEvent> &events);
     int32_t QuerySecurityEventBatch(const std::vector<SecurityEventRuler> &rulers,
         std::vector<SecurityEvent> &events, std::vector<int64_t> &failedEventIds);
+    std::unordered_map<int64_t, uint64_t> QueryCollectorsStats();
     void CloseLib();
 private:
     DataCollection() = default;
@@ -64,6 +66,9 @@ private:
     void IncrementSubscribeCount(int64_t eventId);
     bool DecrementSubscribeCount(int64_t eventId);
     void RebindStickyCollector(int64_t eventId, std::shared_ptr<ICollectorFwk> api);
+    // 聚合各采集器 CollectStats 增量并按 eventId 合并；按 ICollector 实例去重（同一 .so 可能挂在多个
+    // eventId 下，CollectStats 为 FetchAndReset 语义，重复调用会吞掉增量）
+    static std::unordered_map<int64_t, uint64_t> MergeCollectorsStats(std::vector<ICollector *> collectors);
     ffrt::mutex closeLibmutex_;
     // 串行化"加载/启动/查询采集器"与"停止/卸载采集器"整体操作（含 dlopen/dlclose 与采集器代码执行）。
     // eventIdToLoaderMap_/eventIdToSubscribeCount_ 只在本锁串行化的操作内被访问，无需第二把锁。
