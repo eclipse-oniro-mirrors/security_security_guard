@@ -563,6 +563,54 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventNormal001, TestSize.Level0)
     EXPECT_EQ(result.clientIds.size(), 1u);
 }
 
+// 告警2回归: 分片路由键必须在注册循环完成后统一发布（而非 RegisterNormalClient 逐 client
+// 发布），注册期间 ctx（计数递增/clientAppInfos 写入）对外不可见。断言 API 边界不变量：
+// dispatch 返回后（首个 OnAuthEvent 推送完成前），该 client 的分片键已发布且注册数据完整
+HWTEST_F(AuthCoordinatorTest, DispatchEventPublishesShardKeys001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7602;
+    params.callerUid = 7602;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+
+    {
+        std::lock_guard<ffrt::mutex> lk(manager.mutex_);
+        session->GetEventIds().insert(2004);
+        session->RegisterEventService(2004, "svc-dispatch-publish");
+    }
+
+    auto ctx = MakeRoutingContext(2004);
+    AuthCoordinator::DispatchResult result;
+    AuthEventInfo eventInfo(2004, "v1", "content");
+    AuthCoordinator::DispatchParams dp{eventInfo, *ctx, result, ctx};
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DispatchEventToClients(dp);
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    ASSERT_EQ(result.seqnums.size(), 1u);
+    EXPECT_EQ(result.clientIds.size(), 1u);
+    // 注册数据完整：计数/appInfo 在键发布前已写入锁内
+    EXPECT_EQ(ctx->clientAppInfos.count(result.clientIds[0]), 1u);
+    EXPECT_EQ(ctx->clientAppInfos[result.clientIds[0]].seqnum, result.seqnums[0]);
+    // 分片键已发布：FindRoutingContext 可命中同一 ctx
+    auto ctxPtr = coordinator.FindRoutingContext(result.clientIds[0], result.seqnums[0]);
+    EXPECT_NE(ctxPtr, nullptr);
+    EXPECT_EQ(ctxPtr->eventId, 2004);
+    // 清理分片键（对应 WaitForCompletion 的清理路径）
+    std::string key = AuthCoordinator::MakeSeqnumKey(result.clientIds[0], result.seqnums[0]);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+    coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+}
+
 // ============== EvaluateStrictPolicy ==============
 
 HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyDeny001, TestSize.Level0)
@@ -720,6 +768,30 @@ HWTEST_F(AuthCoordinatorTest, RecordClientResultAlreadySatisfied001, TestSize.Le
     EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);
 }
 
+// 告警2回归: 同一 client 重复回填（恶意 client 在 400ms 窗口内重放同一 seqnum）必须幂等，
+// 否则 DecrementCounters 双减导致"全部完成"误判提前、漏掉其他 client 的意见
+HWTEST_F(AuthCoordinatorTest, RecordClientResultDuplicate001, TestSize.Level0)
+{
+    auto ctx = MakeRoutingContext(5004);
+    ctx->sentClientCount = 2;  // c1 + c2，c2 未回填
+    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientPromises["c2"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
+    ctx->clientTimeoutStrategies["c2"] = AuthStrategy::ALLOW;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);
+    EXPECT_EQ(ctx->sentClientCount, 1u);  // 2-1
+    EXPECT_FALSE(ctx->completed);        // c2 未回填，不能提前完成
+    // 重放同一 client：跳过，计数不双减、promise 不重复 set
+    coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::DENY);
+    EXPECT_EQ(ctx->clientResults.size(), 1u);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);  // 首次结果不被覆盖
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    EXPECT_FALSE(ctx->completed);
+    EXPECT_EQ(ctx->satisfiedClientIds.count("c1"), 1u);
+}
+
 // ============== FindRoutingContext ==============
 
 HWTEST_F(AuthCoordinatorTest, FindRoutingContextNotFound001, TestSize.Level0)
@@ -809,6 +881,85 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultDeny001, TestSize.Level0)
         std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
         coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
     }
+}
+
+// 告警2回归: 同一 seqnum 重复回填（集成级）——SetAuthResult 重放受理但幂等，
+// 只记一次结果、计数只减一次，不因双减导致聚合误判提前
+HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReply001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string clientId = "dup_client_6102";
+    int64_t seqnum = 6102;
+    auto ctx = MakeRoutingContext(6102);
+    ctx->sentClientCount = 2;  // 两 client，另一个尚未回填
+    ctx->clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientTimeoutStrategies[clientId] = AuthStrategy::ALLOW;
+    ctx->clientAppInfos[clientId] = {7100, 7100, seqnum};
+    ctx->eventContent = "content";
+    ctx->beginTime = 1234567890;
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+    }
+
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7100;
+    params.callerUid = 7100;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    session->clientId_ = clientId;
+
+    AuthEvent event(6102);
+    event.SetSeqnum(seqnum);
+    EXPECT_EQ(coordinator.SetAuthResult(session, event, AuthStrategy::ALLOW), SUCCESS);
+    EXPECT_EQ(ctx->sentClientCount, 1u);  // 2-1
+    EXPECT_FALSE(ctx->completed);        // 另一 client 未回填，不能提前完成
+    // 重放同一 seqnum（改报 DENY 试图误阻断）：受理但幂等，计数不双减、结果不覆盖
+    EXPECT_EQ(coordinator.SetAuthResult(session, event, AuthStrategy::DENY), SUCCESS);
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    EXPECT_EQ(ctx->clientResults.size(), 1u);
+    EXPECT_EQ(ctx->clientResults[clientId], AuthStrategy::ALLOW);
+    EXPECT_FALSE(ctx->completed);  // 重放的 DENY 不触发误阻断
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+
+    // 清理
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+    }
+}
+
+// 告警2回归: seqnum 为 per-client 递增计数、可被已授权客户端预测。恶意客户端在收到
+// OnAuthEvent 推送前用"预测的下一个 seqnum"提前回填——分片键仅在注册循环完成后统一
+// 发布，此刻键不存在 → NOT_FOUND，ctx（计数/map）不可被并发触碰
+HWTEST_F(AuthCoordinatorTest, SetAuthResultBeforePublish001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7200;
+    params.callerUid = 7200;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    int64_t predicted = session->GenerateSeqnum() + 1;  // 预测下一次分发将使用的 seqnum
+    AuthEvent event(6103);
+    event.SetSeqnum(predicted);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    EXPECT_EQ(coordinator.SetAuthResult(session, event, AuthStrategy::DENY), NOT_FOUND);
 }
 
 // ============== BuildAuthResult ==============
@@ -1363,7 +1514,7 @@ HWTEST_F(AuthCoordinatorTest, ProcessAuthResultAsyncNoClient001, TestSize.Level0
     coordinator.CreateAuthProvider(8501, 8501, cb, "svc_async", providerRemote);
     auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
 
-    // 无订阅 client → sentClientCount==0 → 默认 ALLOW，经 NotifyAuthResult 投递给 resultCallback。
+    // 无订阅 client → dispatchResult.seqnums 为空 → 默认 ALLOW，经 NotifyAuthResult 投递给 resultCallback。
     // 用条件变量等异步链完成，替代固定 sleep（既不 flaky 又把“结果确实投递”变成确定性断言）
     std::mutex doneMtx;
     std::condition_variable doneCv;
