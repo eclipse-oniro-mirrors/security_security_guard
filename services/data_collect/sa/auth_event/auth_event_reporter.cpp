@@ -36,6 +36,7 @@ GetEventWrapperFunc GetEventWrapperEntry()
         auto entry = reinterpret_cast<GetEventWrapperFunc>(dlsym(handle, "GetEventWrapper"));
         if (entry == nullptr) {
             SGLOGI("dlsym GetEventWrapper failed");
+            dlclose(handle);
             return nullptr;
         }
         SGLOGD("dlopen event wrapper success");
