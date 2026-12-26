@@ -143,7 +143,6 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
         ctx->eventContent = content;
         ctx->beginTime = fdp.ConsumeIntegral<int64_t>();
         ctx->sentClientCount = 1;
-        ctx->clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
         ctx->clientTimeoutStrategies[clientId] =
             fdp.ConsumeBool() ? AuthStrategy::DENY : AuthStrategy::ALLOW;
         ctx->clientAppInfos[clientId] = {callerPid, callerUid, seqnum};

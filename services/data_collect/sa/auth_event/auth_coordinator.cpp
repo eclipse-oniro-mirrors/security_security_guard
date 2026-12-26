@@ -286,12 +286,11 @@ void AuthCoordinator::RegisterNormalClient(const DispatchParams &params, AuthEve
         static_cast<int32_t>(timeoutStrategy));
     {
         std::lock_guard<ffrt::mutex> lk(params.ctx.ctxMutex);
-        // M12: 记录 per-client 应用信息，供超时 HA 打点；与 clientTimeoutStrategies/clientPromises
-        // 同入锁写：clientAppInfos 会被回填/超时路径（ReportDenyResult/HandleTimeout）在
-        // ctxMutex 内读取，锁外写会构成 map 并发读写（数据竞争）
+        // M12: 记录 per-client 应用信息，供超时 HA 打点；与 clientTimeoutStrategies 同入锁写：
+        // clientAppInfos 会被回填/超时路径（ReportDenyResult/HandleTimeout）在 ctxMutex 内
+        // 读取，锁外写会构成 map 并发读写（数据竞争）
         params.ctx.clientAppInfos[clientId] = {session->GetPid(), session->GetUid(), seqnum};
         params.ctx.clientTimeoutStrategies[clientId] = timeoutStrategy;
-        params.ctx.clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
     }
     // 分片路由键不在此时写入：统一延后到 DispatchEventToClients 注册循环完成后发布。
     // 若逐 client 发布，后续 client 注册（计数递增/map 写入）期间，已发布 client 即可经
@@ -458,12 +457,6 @@ void AuthCoordinator::HandleTimeoutClient(RoutingContext &ctx, const std::string
         SGLOGW("timeout ALLOW client, record TIMEOUT, eventId=%{public}" PRId64 ", clientId=%{public}s"
             ", seqnum=%{public}" PRId64, ctx.eventId, clientId.c_str(), seqnum);
     }
-    auto promiseIter = ctx.clientPromises.find(clientId);
-    if (promiseIter != ctx.clientPromises.end() && promiseIter->second != nullptr &&
-        ctx.satisfiedClientIds.find(clientId) == ctx.satisfiedClientIds.end()) {
-        ctx.satisfiedClientIds.insert(clientId);
-        promiseIter->second->set_value(strategy);
-    }
 }
 
 // 超时 HA 打点: 所有超时订阅者都需上报 TIMEOUT 结果
@@ -584,9 +577,6 @@ void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> pr
         ctxPtr->beginTime = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         ctxPtr->eventContent = event.GetContent();
-        // eventMetadata 留空: SA 只把 seqnum 赋值到 AuthEvent.seqnum（见 PushEventsToClients），
-        // metadata 由消费方（另一仓）解析 seqnum 后自行填充；AuthEventInfo 无 metadata 字段，
-        // per-request 级别无法存储 per-client 的多值
         ctxPtr->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
         SGLOGD("routing context created, contentLen=%{public}zu", ctxPtr->eventContent.size());
         DispatchResult dispatchResult;
@@ -749,12 +739,6 @@ void AuthCoordinator::RecordClientResult(RoutingContext &ctx, const std::string 
     }
     AuthEventStatistics::GetInstance().IncrementReply(ctx.eventId);
     ctx.clientResults[clientId] = strategy;
-    auto promiseIter = ctx.clientPromises.find(clientId);
-    if (promiseIter != ctx.clientPromises.end() && promiseIter->second != nullptr &&
-        ctx.satisfiedClientIds.find(clientId) == ctx.satisfiedClientIds.end()) {
-        ctx.satisfiedClientIds.insert(clientId);
-        promiseIter->second->set_value(strategy);
-    }
     DecrementCounters(ctx, clientId);
     EvaluateStrictPolicy(ctx, strategy, ctx.eventId, clientId);
     // ALLOW 回填但还有 pending client：聚合未完成，记录中间态便于排查"哪个 client 还没回填"

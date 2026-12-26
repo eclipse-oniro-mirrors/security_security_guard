@@ -70,14 +70,12 @@ private:
         int64_t eventId {0};
         int64_t beginTime {0};
         std::string eventContent;      // M12: 原始事件内容，供超时 HA 打点
-        std::string eventMetadata;     // M12: 原始事件 metadata，供超时 HA 打点
         // 原子: 递减/完成判定在 ctxMutex 内（binder 回填），但 ffrt 分发任务侧存在锁外读取
         // （dispatch 后日志）——锁只串行化持锁方，单边持锁无保护，非原子读写构成数据竞争
         std::atomic<size_t> sentClientCount {0};
         std::atomic<size_t> defaultDenyCount {0};
         std::map<std::string, AuthStrategy> clientResults;          // clientId → 回填策略
         std::map<std::string, AuthStrategy> clientTimeoutStrategies; // clientId → 超时策略
-        std::map<std::string, std::shared_ptr<ffrt::promise<AuthStrategy>>> clientPromises; // clientId → promise
         // M12: per-client 应用信息，供超时 HA 打点（应用信息+事件信息+超时时间）
         struct ClientAppInfo {
             pid_t pid {0};
@@ -89,7 +87,6 @@ private:
         ffrt::mutex ctxMutex;
         bool completed {false};
         bool resultPromiseSatisfied {false};
-        std::set<std::string> satisfiedClientIds;
         AuthStrategy mergedAuthStrategy {AuthStrategy::ALLOW};
     };
 
