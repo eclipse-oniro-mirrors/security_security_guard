@@ -32,6 +32,7 @@
 #include "auth_provider_callback_proxy.h"
 #include "auth_provider_session_service.h"
 #include "auth_result_callback_proxy.h"
+#include "config_data_manager.h"
 #include "i_auth_event_callback.h"
 #include "i_auth_result_callback.h"
 #include "ipc_skeleton.h"
@@ -623,6 +624,19 @@ int32_t AuthCoordinator::RequestAuthResult(AuthProviderSessionService *provider,
             return BAD_PARAM;
         }
         providerSptr = *iter;
+    }
+    // 事件归属校验（fail-closed）：provider 仅可对配置中声明归属本 serviceId 的事件发起授权请求，
+    // 防止跨服务事件伪造（service A 的 provider 以 B 的事件发起授权，污染 B 的事件路由与统计）。
+    // 三类拒绝：事件未配置 / 配置未声明归属 serviceId / 归属与 provider 注册的 serviceId 不符。
+    EventCfg eventCfg {};
+    if (!ConfigDataManager::GetInstance().GetEventConfig(event.GetEventId(), eventCfg) ||
+        eventCfg.serviceId.empty() || eventCfg.serviceId != provider->GetServiceId()) {
+        SGLOGE("event ownership check failed, eventId=%{public}" PRId64
+            ", cfgServiceId=%{public}s, providerServiceId=%{public}s", event.GetEventId(),
+            eventCfg.serviceId.c_str(), provider->GetServiceId().c_str());
+        provider->DecrementActiveRequest();  // 回滚已递增的并发计数（与 not-found 路径同款）
+        AuthEventStatistics::GetInstance().IncrementRecvRequestReject(event.GetEventId());
+        return BAD_PARAM;
     }
     int64_t eventId = event.GetEventId();
     SGLOGI("RequestAuthResult, eventId=%{public}" PRId64
