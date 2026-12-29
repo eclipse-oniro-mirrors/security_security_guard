@@ -416,6 +416,43 @@ HWTEST_F(AuthCoordinatorTest, RemoveProviderValid001, TestSize.Level0)
     EXPECT_FALSE(provider->IsValid());
 }
 
+// ============== Destroy 与死亡回调双路径回归（take-once 幂等） ==============
+// 回归场景: Destroy IPC 线程与 binder 死亡通知线程并发清理同一 provider 的 deathRecipient_。
+// 修复前两条路径各自无锁置空（double-DecRef）可致 recipient 提前析构（UAF/SA 崩溃）；
+// 修复后置空为取走（TakeDeathRecipient），任一顺序下成员槽位的强引用只递减一次。
+// 单测以两路径交替到达模拟并发时序，校验第二次清理拿到空、重复清理无害。
+HWTEST_F(AuthCoordinatorTest, DestroyThenRemoveProviderIdempotent001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7500, 7500, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    sptr<AuthProviderSessionService> providerSptr = provider;
+    coordinator.DestroyAuthProvider(provider);  // Destroy 先取走 recipient 并摘除注册
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    coordinator.RemoveProvider(providerSptr);  // 死亡回调随后到达：Take 只会得到空
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    EXPECT_FALSE(provider->IsValid());
+    coordinator.DestroyAuthProvider(provider);  // 再来一次 Destroy：集合中已无，无害早退
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+}
+
+HWTEST_F(AuthCoordinatorTest, RemoveProviderThenDestroyIdempotent001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(7510, 7510, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    sptr<AuthProviderSessionService> providerSptr = provider;
+    coordinator.RemoveProvider(providerSptr);  // 死亡回调先清理：取走 recipient
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    coordinator.DestroyAuthProvider(provider);  // Destroy 随后到达：集合已无此 provider，早退
+    EXPECT_EQ(nullptr, provider->GetDeathRecipient());
+    EXPECT_FALSE(provider->IsValid());
+}
+
 // ============== NotifyDegradedClient ==============
 
 HWTEST_F(AuthCoordinatorTest, NotifyDegradedClientProxyNull001, TestSize.Level0)
@@ -462,7 +499,7 @@ static std::shared_ptr<AuthCoordinator::RoutingContext> MakeRoutingContext(int64
     return ctx;
 }
 
-// 辅助: 把 ctx 以 (clientId, seqnum) 写入分片路由表（等价分发侧 RegisterNormalClient 的路由注册）
+// 辅助: 把 ctx 以 (clientId, seqnum) 写入分片路由表（等价分发侧注册循环的键发布）
 static void RegisterSeqnumKey(const std::shared_ptr<AuthCoordinator::RoutingContext> &ctx,
     const std::string &clientId, int64_t seqnum)
 {
@@ -471,6 +508,16 @@ static void RegisterSeqnumKey(const std::shared_ptr<AuthCoordinator::RoutingCont
     auto &coordinator = AuthCoordinator::GetInstance();
     std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
     coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+}
+
+// 辅助: 从分片路由表移除 (clientId, seqnum) 键（用例收尾清理）
+static void UnregisterSeqnumKey(const std::string &clientId, int64_t seqnum)
+{
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+    coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
 }
 
 // 辅助: 创建真实 client session 并把 clientId_ 覆盖为指定值（对齐手工注册的路由 key）
@@ -571,6 +618,54 @@ HWTEST_F(AuthCoordinatorTest, DispatchEventNormal001, TestSize.Level0)
     EXPECT_EQ(result.clientIds.size(), 1u);
 }
 
+// 告警2回归: 分片路由键必须在注册循环完成后统一发布（而非 RegisterNormalClient 逐 client
+// 发布），注册期间 ctx（计数递增/clientAppInfos 写入）对外不可见。断言 API 边界不变量：
+// dispatch 返回后（首个 OnAuthEvent 推送完成前），该 client 的分片键已发布且注册数据完整
+HWTEST_F(AuthCoordinatorTest, DispatchEventPublishesShardKeys001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    EXPECT_CALL(*cb, SendRequest(_, _, _, _)).WillOnce(Return(SUCCESS));
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7602;
+    params.callerUid = 7602;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+
+    {
+        std::lock_guard<ffrt::mutex> lk(manager.mutex_);
+        session->GetEventIds().insert(2004);
+        session->RegisterEventService(2004, "svc-dispatch-publish");
+    }
+
+    auto ctx = MakeRoutingContext(2004);
+    AuthCoordinator::DispatchResult result;
+    AuthEventInfo eventInfo(2004, "v1", "content");
+    AuthCoordinator::DispatchParams dp{eventInfo, *ctx, result, ctx};
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.DispatchEventToClients(dp);
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    ASSERT_EQ(result.seqnums.size(), 1u);
+    EXPECT_EQ(result.clientIds.size(), 1u);
+    // 注册数据完整：计数/appInfo 在键发布前已写入锁内
+    EXPECT_EQ(ctx->clientAppInfos.count(result.clientIds[0]), 1u);
+    EXPECT_EQ(ctx->clientAppInfos[result.clientIds[0]].seqnum, result.seqnums[0]);
+    // 分片键已发布：FindRoutingContext 可命中同一 ctx
+    auto ctxPtr = coordinator.FindRoutingContext(result.clientIds[0], result.seqnums[0]);
+    EXPECT_NE(ctxPtr, nullptr);
+    EXPECT_EQ(ctxPtr->eventId, 2004);
+    // 清理分片键（对应 WaitForCompletion 的清理路径）
+    std::string key = AuthCoordinator::MakeSeqnumKey(result.clientIds[0], result.seqnums[0]);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+    coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+}
+
 // ============== EvaluateStrictPolicy ==============
 
 HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyDeny001, TestSize.Level0)
@@ -625,7 +720,6 @@ HWTEST_F(AuthCoordinatorTest, EvaluateStrictPolicyNullPromise001, TestSize.Level
 HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientDeny001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(3501);
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.HandleTimeoutClient(*ctx, "c1", AuthStrategy::DENY);
     // PR #544: 超时场景 clientResults 统一记 TIMEOUT（表示超时未回填），mergedAuthStrategy 才记 DENY
@@ -637,23 +731,12 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientDeny001, TestSize.Level0)
 HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientAllow001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(3502);
-    ctx->clientPromises["c2"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.HandleTimeoutClient(*ctx, "c2", AuthStrategy::ALLOW);
     // ALLOW 超时：clientResults 记 TIMEOUT，不触发阻断
     EXPECT_EQ(ctx->clientResults["c2"], AuthStrategy::TIMEOUT);
     EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
     EXPECT_FALSE(ctx->completed);
-}
-
-HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientSatisfiedPromise001, TestSize.Level0)
-{
-    auto ctx = MakeRoutingContext(3503);
-    ctx->clientPromises["c3"] = std::make_shared<ffrt::promise<AuthStrategy>>();
-    ctx->satisfiedClientIds.insert("c3");  // 已满足 → 不重复 set_value
-    auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.HandleTimeoutClient(*ctx, "c3", AuthStrategy::DENY);
-    EXPECT_EQ(ctx->clientResults["c3"], AuthStrategy::TIMEOUT);
 }
 
 // ============== DecrementCounters ==============
@@ -698,7 +781,6 @@ HWTEST_F(AuthCoordinatorTest, RecordClientResultCompleted001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(5001);
     ctx->completed = true;  // 已完成 → 跳过
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
     EXPECT_TRUE(ctx->clientResults.empty());  // completed 时不记录
@@ -708,7 +790,6 @@ HWTEST_F(AuthCoordinatorTest, RecordClientResultNormal001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(5002);
     ctx->sentClientCount = 1;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
@@ -717,32 +798,25 @@ HWTEST_F(AuthCoordinatorTest, RecordClientResultNormal001, TestSize.Level0)
     EXPECT_TRUE(ctx->completed);  // 全部回填 → ALLOW 完成
 }
 
-HWTEST_F(AuthCoordinatorTest, RecordClientResultAlreadySatisfied001, TestSize.Level0)
+// 告警2回归: 同一 client 重复回填（恶意 client 在 400ms 窗口内重放同一 seqnum）必须幂等，
+// 否则 DecrementCounters 双减导致"全部完成"误判提前、漏掉其他 client 的意见
+HWTEST_F(AuthCoordinatorTest, RecordClientResultDuplicate001, TestSize.Level0)
 {
-    auto ctx = MakeRoutingContext(5003);
-    ctx->sentClientCount = 1;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
-    ctx->satisfiedClientIds.insert("c1");  // 已满足 → 不重复 set_value
+    auto ctx = MakeRoutingContext(5004);
+    ctx->sentClientCount = 2;  // c1 + c2，c2 未回填
+    ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
+    ctx->clientTimeoutStrategies["c2"] = AuthStrategy::ALLOW;
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::ALLOW);
     EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);
-}
-
-HWTEST_F(AuthCoordinatorTest, RecordClientResultDuplicateGuard001, TestSize.Level0)
-{
-    // 纵深防御层：clientResults 已含该 client 时，重复回填不得再次递减计数/触发完成/重复计数。
-    // 若无此守卫，重复回填会把 sentClientCount 提前清零 → 聚合提前判全 ALLOW（认证绕过）
-    auto ctx = MakeRoutingContext(5004);
-    ctx->sentClientCount = 2;
-    ctx->clientPromises["dup_c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
-    ctx->clientTimeoutStrategies["dup_c1"] = AuthStrategy::ALLOW;
-    ctx->clientResults["dup_c1"] = AuthStrategy::ALLOW;  // 该 client 已回填过
-    auto &coordinator = AuthCoordinator::GetInstance();
-    coordinator.RecordClientResult(*ctx, "dup_c1", AuthStrategy::ALLOW);  // 重复回填
-    EXPECT_EQ(2u, ctx->sentClientCount);       // 未被二次递减
-    EXPECT_FALSE(ctx->completed);               // 未被提前完成
-    EXPECT_EQ(0u, ctx->satisfiedClientIds.size());  // per-client promise 未被重复满足
-    EXPECT_EQ(AuthStrategy::ALLOW, ctx->clientResults["dup_c1"]);  // 原结果未被覆盖
+    EXPECT_EQ(ctx->sentClientCount, 1u);  // 2-1
+    EXPECT_FALSE(ctx->completed);        // c2 未回填，不能提前完成
+    // 重放同一 client：跳过，计数不双减
+    coordinator.RecordClientResult(*ctx, "c1", AuthStrategy::DENY);
+    EXPECT_EQ(ctx->clientResults.size(), 1u);
+    EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);  // 首次结果不被覆盖
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    EXPECT_FALSE(ctx->completed);
 }
 
 // ============== FindRoutingContext ==============
@@ -794,7 +868,6 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultDeny001, TestSize.Level0)
     int64_t seqnum = 6101;
     auto ctx = MakeRoutingContext(6101);
     ctx->sentClientCount = 1;
-    ctx->clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientTimeoutStrategies[clientId] = AuthStrategy::DENY;
     ctx->clientAppInfos[clientId] = {7000, 7000, seqnum};
     ctx->eventContent = "content";
@@ -836,25 +909,76 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultDeny001, TestSize.Level0)
     }
 }
 
-HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReplyRejected001, TestSize.Level0)
+// 告警2回归: 同一 seqnum 重复回填（集成级）——SetAuthResult 重放受理但幂等，
+// 只记一次结果、计数只减一次，不因双减导致聚合误判提前
+HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReply001, TestSize.Level0)
 {
-    // 安全回归（认证绕过防护）：c1 重放同一 (clientId, seqnum) 回填必须被拒。
-    // 修复前：路由项不消费，重复回填二次递减计数 → sentClientCount 提前清零 →
-    // 聚合在 c2 未回填时提前判全 ALLOW；修复后：首次回填即消费路由项，重放 NOT_FOUND
     auto &coordinator = AuthCoordinator::GetInstance();
-    std::string c1 = "dup_reply_c1";
-    std::string c2 = "dup_reply_c2";
+    std::string clientId = "dup_client_6102";
+    int64_t seqnum = 6102;
+    auto ctx = MakeRoutingContext(6102);
+    ctx->sentClientCount = 2;  // 两 client，另一个尚未回填
+    ctx->clientTimeoutStrategies[clientId] = AuthStrategy::ALLOW;
+    ctx->clientAppInfos[clientId] = {7100, 7100, seqnum};
+    ctx->eventContent = "content";
+    ctx->beginTime = 1234567890;
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+    }
+
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7100;
+    params.callerUid = 7100;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    session->clientId_ = clientId;
+
+    AuthEvent event(6102);
+    event.SetSeqnum(seqnum);
+    EXPECT_EQ(coordinator.SetAuthResult(session, event, AuthStrategy::ALLOW), SUCCESS);
+    EXPECT_EQ(ctx->sentClientCount, 1u);  // 2-1
+    EXPECT_FALSE(ctx->completed);        // 另一 client 未回填，不能提前完成
+    // 重放同一 seqnum（改报 DENY 试图误阻断）：受理但幂等，计数不双减、结果不覆盖
+    EXPECT_EQ(coordinator.SetAuthResult(session, event, AuthStrategy::DENY), SUCCESS);
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    EXPECT_EQ(ctx->clientResults.size(), 1u);
+    EXPECT_EQ(ctx->clientResults[clientId], AuthStrategy::ALLOW);
+    EXPECT_FALSE(ctx->completed);  // 重放的 DENY 不触发误阻断
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::ALLOW);
+
+    // 清理
+    {
+        std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+        coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+    }
+}
+
+// 两 client 场景的重复回填安全回归（认证绕过防护，与上方单 client 幂等用例互补）：
+// c1 重放受理但幂等——计数不双减、聚合不提前完成、结果不被改写；c2 的真实 DENY 照常生效
+HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReplyIdempotent001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string c1 = "dup_idem_c1";
+    std::string c2 = "dup_idem_c2";
     int64_t seq1 = 6151;
     int64_t seq2 = 6152;
     auto ctx = MakeRoutingContext(6150);
     ctx->sentClientCount = 2;
-    ctx->eventContent = "dup_reply";
+    ctx->eventContent = "dup_idem";
     ctx->beginTime = 1234567890;
     ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
-    for (const auto &c : {c1, c2}) {
-        ctx->clientPromises[c] = std::make_shared<ffrt::promise<AuthStrategy>>();
-        ctx->clientTimeoutStrategies[c] = AuthStrategy::ALLOW;
-    }
+    ctx->clientTimeoutStrategies[c1] = AuthStrategy::ALLOW;
+    ctx->clientTimeoutStrategies[c2] = AuthStrategy::ALLOW;
     ctx->clientAppInfos[c1] = {7400, 7400, seq1};
     ctx->clientAppInfos[c2] = {7401, 7401, seq2};
     RegisterSeqnumKey(ctx, c1, seq1);
@@ -868,26 +992,29 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReplyRejected001, TestSize.L
     AuthEvent event1(6150);
     event1.SetSeqnum(seq1);
     EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session1, event1, AuthStrategy::ALLOW));
-    EXPECT_EQ(1u, ctx->sentClientCount);
+    EXPECT_EQ(ctx->sentClientCount, 1u);
     EXPECT_FALSE(ctx->completed);
-    // 2. c1 重放同一回填：路由项已一次性消费 → NOT_FOUND，计数/状态/聚合承诺均不变
-    EXPECT_EQ(NOT_FOUND, coordinator.SetAuthResult(session1, event1, AuthStrategy::ALLOW));
-    EXPECT_EQ(1u, ctx->sentClientCount);            // 未被二次递减
-    EXPECT_FALSE(ctx->completed);                    // 未被提前完成
-    EXPECT_FALSE(ctx->resultPromiseSatisfied);      // 聚合未被提前满足（allow 提前返回被阻断）
-    // 3. c2 回填 DENY：从严策略照常生效——重复回填未能绕过阻断
+    // 2. c1 重放（改报 DENY）：受理但幂等——计数不双减、结果不覆盖、聚合承诺不提前满足
+    EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session1, event1, AuthStrategy::DENY));
+    EXPECT_EQ(ctx->sentClientCount, 1u);                     // 未被二次递减
+    EXPECT_EQ(ctx->clientResults.size(), 1u);               // 幂等不新增记录
+    EXPECT_EQ(ctx->clientResults[c1], AuthStrategy::ALLOW);  // 原结果不被重放覆盖
+    EXPECT_FALSE(ctx->completed);                            // 未被提前完成
+    EXPECT_FALSE(ctx->resultPromiseSatisfied);              // 提前 ALLOW 被阻断
+    // 3. c2 真实回填 DENY：从严策略照常生效
     AuthEvent event2(6150);
     event2.SetSeqnum(seq2);
     EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session2, event2, AuthStrategy::DENY));
-    EXPECT_EQ(AuthStrategy::DENY, ctx->mergedAuthStrategy);
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
     EXPECT_TRUE(ctx->completed);
     EXPECT_TRUE(ctx->resultPromiseSatisfied);
-    // 路由项均被回填消费，无需清理
+    UnregisterSeqnumKey(c1, seq1);
+    UnregisterSeqnumKey(c2, seq2);
 }
 
+// 回填绑定校验：seqnum 命中但 eventId 与分发实例不一致 → fail-closed 拒绝，不记录不计数
 HWTEST_F(AuthCoordinatorTest, SetAuthResultEventIdMismatch001, TestSize.Level0)
 {
-    // 回填绑定校验：seqnum 命中但 eventId 与分发实例不一致 → fail-closed 拒绝，不记录不计数
     auto &coordinator = AuthCoordinator::GetInstance();
     std::string c1 = "mismatch_c1";
     int64_t seq1 = 6161;
@@ -895,7 +1022,6 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultEventIdMismatch001, TestSize.Level0)
     ctx->sentClientCount = 1;
     ctx->eventContent = "mismatch";
     ctx->beginTime = 1234567890;
-    ctx->clientPromises[c1] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientTimeoutStrategies[c1] = AuthStrategy::ALLOW;
     RegisterSeqnumKey(ctx, c1, seq1);
     auto *session = MakeSessionWithClientId(c1, 7450);
@@ -904,10 +1030,34 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultEventIdMismatch001, TestSize.Level0)
     AuthEvent event(6199);  // eventId 与 ctx(6160) 错配
     event.SetSeqnum(seq1);
     EXPECT_EQ(BAD_PARAM, coordinator.SetAuthResult(session, event, AuthStrategy::DENY));
-    EXPECT_EQ(1u, ctx->sentClientCount);       // 计数未动
-    EXPECT_TRUE(ctx->clientResults.empty());    // 未记录
-    EXPECT_FALSE(ctx->completed);               // 未完成
-    // 错配回填已消费路由项，无需清理
+    EXPECT_EQ(ctx->sentClientCount, 1u);       // 计数未动
+    EXPECT_TRUE(ctx->clientResults.empty());   // 未记录
+    EXPECT_FALSE(ctx->completed);              // 未完成
+    UnregisterSeqnumKey(c1, seq1);  // 错配回填不消费键，需手动清理
+}
+
+// 告警2回归: seqnum 为 per-client 递增计数、可被已授权客户端预测。恶意客户端在收到
+// OnAuthEvent 推送前用"预测的下一个 seqnum"提前回填——分片键仅在注册循环完成后统一
+// 发布，此刻键不存在 → NOT_FOUND，ctx（计数/map）不可被并发触碰
+HWTEST_F(AuthCoordinatorTest, SetAuthResultBeforePublish001, TestSize.Level0)
+{
+    auto cb = CreateRemoteObject();
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    CreateClientParams params;
+    params.callerPid = 7200;
+    params.callerUid = 7200;
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = cb;
+    manager.CreateAuthEventClient(params, sessionRemote);
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    ASSERT_NE(session, nullptr);
+    int64_t predicted = session->GenerateSeqnum() + 1;  // 预测下一次分发将使用的 seqnum
+    AuthEvent event(6103);
+    event.SetSeqnum(predicted);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    EXPECT_EQ(coordinator.SetAuthResult(session, event, AuthStrategy::DENY), NOT_FOUND);
 }
 
 // ============== BuildAuthResult ==============
@@ -1264,7 +1414,6 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutClientAppInfoFound001, TestSize.Level
 {
     auto ctx = MakeRoutingContext(8201);
     ctx->clientAppInfos["c1"] = {8201, 8201, 99};  // appIt found → seqnum 取 appInfo.seqnum
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.HandleTimeoutClient(*ctx, "c1", AuthStrategy::DENY);
     EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::TIMEOUT);
@@ -1279,7 +1428,6 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutNullCtx001, TestSize.Level0)
     // 预置一个本会被超时处置的无关 ctx：null 调用不应处理它
     auto ctx = MakeRoutingContext(8300);
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     auto &coordinator = AuthCoordinator::GetInstance();
     coordinator.HandleTimeout(nullptr);  // ctxPtr null → 早返回
     EXPECT_FALSE(ctx->completed);
@@ -1290,7 +1438,6 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutDenyClient001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(8301);
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientAppInfos["c1"] = {8301, 8301, 1};
     ctx->eventContent = "deny_timeout";
     ctx->beginTime = 1234567890;
@@ -1308,7 +1455,6 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutAllowAll001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(8302);
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientAppInfos["c1"] = {8302, 8302, 2};
     ctx->eventContent = "allow_timeout";
     ctx->beginTime = 1234567891;
@@ -1325,7 +1471,6 @@ HWTEST_F(AuthCoordinatorTest, HandleTimeoutAlreadyReplied001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(8303);
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientResults["c1"] = AuthStrategy::ALLOW;  // 已回填 → alreadyReplied 跳过
     ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
     auto &coordinator = AuthCoordinator::GetInstance();
@@ -1387,7 +1532,6 @@ HWTEST_F(AuthCoordinatorTest, WaitForCompletionTimeoutDeny001, TestSize.Level0)
     auto &coordinator = AuthCoordinator::GetInstance();
     auto ctx = MakeRoutingContext(8402);
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::DENY;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientAppInfos["c1"] = {8402, 8402, 100};
     ctx->eventContent = "wait_timeout_deny";
     ctx->beginTime = 1234567892;
@@ -1419,7 +1563,6 @@ HWTEST_F(AuthCoordinatorTest, WaitForCompletionTimeoutAllow001, TestSize.Level0)
     ffrt::g_forceFutureTimeout.store(true, std::memory_order_release);
     auto ctx = MakeRoutingContext(8403);
     ctx->clientTimeoutStrategies["c1"] = AuthStrategy::ALLOW;
-    ctx->clientPromises["c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
     ctx->clientAppInfos["c1"] = {8403, 8403, 101};
     ctx->eventContent = "wait_timeout_allow";
     ctx->beginTime = 1234567893;
@@ -1462,7 +1605,7 @@ HWTEST_F(AuthCoordinatorTest, ProcessAuthResultAsyncNoClient001, TestSize.Level0
     coordinator.CreateAuthProvider(8501, 8501, cb, "svc_async", providerRemote);
     auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
 
-    // 无订阅 client → sentClientCount==0 → 默认 ALLOW，经 NotifyAuthResult 投递给 resultCallback。
+    // 无订阅 client → dispatchResult.seqnums 为空 → 默认 ALLOW，经 NotifyAuthResult 投递给 resultCallback。
     // 用条件变量等异步链完成，替代固定 sleep（既不 flaky 又把“结果确实投递”变成确定性断言）
     std::mutex doneMtx;
     std::condition_variable doneCv;

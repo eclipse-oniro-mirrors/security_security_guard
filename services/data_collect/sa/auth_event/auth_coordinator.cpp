@@ -142,6 +142,7 @@ int32_t AuthCoordinator::CreateAuthProvider(pid_t callerPid, int32_t callerUid,
         return BAD_PARAM;
     }
     sptr<AuthProviderSessionService> provider {};
+    sptr<AuthProviderSessionDeathRecipient> recipient {};
     {
         std::lock_guard<ffrt::mutex> lock(mutex_);
         int32_t code = CheckProviderQuotaLocked(callerPid);
@@ -159,16 +160,24 @@ int32_t AuthCoordinator::CreateAuthProvider(pid_t callerPid, int32_t callerUid,
             SGLOGE("new provider fail");
             return AUTH_PROVIDER_INTERNAL_ERROR;
         }
+        // 持锁创建并挂接 recipient 后再入集合：保证集合内的 provider 一律已带 recipient，
+        // 消除"已入集合但成员未设置"的发布窗口（销毁路径并发 Take/Get 时不会读到空）
+        recipient = new (std::nothrow) AuthProviderSessionDeathRecipient(provider);
+        if (recipient == nullptr) {
+            SGLOGE("new death recipient fail");
+            return AUTH_PROVIDER_INTERNAL_ERROR;
+        }
+        provider->SetDeathRecipient(recipient);
         providerSessions_.insert(provider);
     }
-    sptr<AuthProviderSessionDeathRecipient> recipient = new (std::nothrow) AuthProviderSessionDeathRecipient(provider);
-    if (recipient == nullptr || !callback->AddDeathRecipient(recipient)) {
+    // AddDeathRecipient 涉及 binder 注册，放锁外执行；失败则回滚会话与成员引用
+    if (!callback->AddDeathRecipient(recipient)) {
         SGLOGE("add death recipient fail");
         std::lock_guard<ffrt::mutex> lock(mutex_);
         RemoveProviderLocked(provider);
+        provider->TakeDeathRecipient();
         return AUTH_PROVIDER_INTERNAL_ERROR;
     }
-    provider->SetDeathRecipient(recipient);
     providerRemote = provider;
     SGLOGI("create auth provider success, serviceId=%{public}s, pid=%{private}d",
         serviceId.c_str(), static_cast<int32_t>(callerPid));
@@ -185,7 +194,6 @@ void AuthCoordinator::DestroyAuthProvider(AuthProviderSessionService *provider)
     }
     SGLOGI("DestroyAuthProvider, serviceId=%{public}s, pid=%{private}d", provider->GetServiceId().c_str(),
         static_cast<int32_t>(provider->GetPid()));
-    // 先 RemoveDeathRecipient 再从集合移除，避免移除后 provider 析构导致 use-after-free
     sptr<AuthProviderSessionService> keepAlive = nullptr;
     {
         std::lock_guard<ffrt::mutex> lock(mutex_);
@@ -198,12 +206,13 @@ void AuthCoordinator::DestroyAuthProvider(AuthProviderSessionService *provider)
         (*iter)->MarkInvalid();
         RemoveProviderLocked(*iter);
     }
-    if (keepAlive->GetCallback() != nullptr && keepAlive->GetDeathRecipient() != nullptr) {
-        keepAlive->GetCallback()->RemoveDeathRecipient(keepAlive->GetDeathRecipient());
+    // 先 Take（take-once）再摘除注册：与 OnRemoteDied→RemoveProvider 并发时仅一方能取到非空
+    // recipient，成员槽位的强引用只递减一次，避免 double-DecRef 使 recipient 提前析构（UAF）
+    sptr<IRemoteObject> callback = keepAlive->GetCallback();
+    sptr<IRemoteObject::DeathRecipient> recipient = keepAlive->TakeDeathRecipient();
+    if (callback != nullptr && recipient != nullptr) {
+        callback->RemoveDeathRecipient(recipient);
     }
-    // P1-1: 断开 Provider 与 DeathRecipient 的循环引用，防止内存泄漏
-    // provider 持 sptr<DeathRecipient>，DeathRecipient 持 sptr<provider>，不显式断开则两者无法析构
-    keepAlive->ClearDeathRecipient();
     SGLOGI("destroy auth provider success, pid=%{private}d", static_cast<int32_t>(keepAlive->GetPid()));
     // provider 销毁只影响自己，不通知其他 provider
 }
@@ -219,8 +228,9 @@ void AuthCoordinator::RemoveProvider(const sptr<AuthProviderSessionService> &pro
         provider->MarkInvalid();
         RemoveProviderLocked(provider);
     }
-    // P1-1: 死亡回调路径同样需断开循环引用
-    provider->ClearDeathRecipient();
+    // 取走强引用，由返回的临时 sptr 析构统一递减：与 Destroy 路径并发时仅一方取到非空值，
+    // 成员槽位只递减一次（take-once）；recipient 持 provider 为 wptr，不存在循环引用
+    provider->TakeDeathRecipient();
     // provider 死亡只影响自己，不通知其他 provider
 }
 
@@ -262,13 +272,13 @@ void AuthCoordinator::RegisterNormalClient(const DispatchParams &params, AuthEve
 {
     std::string clientId = session->GetClientId();
     AuthStrategy timeoutStrategy = session->GetTimeoutStrategy();
+    // atomic 递增: 递增本身在键发布前完成（发布前 ctx 对回填路径不可见），但 ffrt 侧
+    // dispatch 后存在锁外读取（日志），与 binder 回填路径的锁内递减并发，故计数须为原子
     params.ctx.sentClientCount++;
     if (timeoutStrategy == AuthStrategy::DENY) {
         params.ctx.defaultDenyCount++;
     }
     int64_t seqnum = session->GenerateSeqnum();
-    // M12: 记录 per-client 应用信息，供超时 HA 打点
-    params.ctx.clientAppInfos[clientId] = {session->GetPid(), session->GetUid(), seqnum};
     params.result.seqnums.push_back(seqnum);
     params.result.clientIds.push_back(clientId);
     SGLOGI("register normal client, eventId=%{public}" PRId64
@@ -277,16 +287,15 @@ void AuthCoordinator::RegisterNormalClient(const DispatchParams &params, AuthEve
         static_cast<int32_t>(timeoutStrategy));
     {
         std::lock_guard<ffrt::mutex> lk(params.ctx.ctxMutex);
+        // M12: 记录 per-client 应用信息，供超时 HA 打点；与 clientTimeoutStrategies 同入锁写：
+        // clientAppInfos 会被回填/超时路径（ReportDenyResult/HandleTimeout）在 ctxMutex 内
+        // 读取，锁外写会构成 map 并发读写（数据竞争）
+        params.ctx.clientAppInfos[clientId] = {session->GetPid(), session->GetUid(), seqnum};
         params.ctx.clientTimeoutStrategies[clientId] = timeoutStrategy;
-        params.ctx.clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
     }
-    // P1-3: seqnumKey → ctxPtr 写入对应分片，SetAuthResult 只需锁对应分片（~2μs）
-    std::string seqnumKey = MakeSeqnumKey(clientId, seqnum);
-    size_t shardIdx = GetSeqnumShardIndex(seqnumKey);
-    {
-        std::lock_guard<ffrt::mutex> lk(seqnumShards_[shardIdx].mutex);
-        seqnumShards_[shardIdx].seqnumToCtx[seqnumKey] = params.ctxPtr;
-    }
+    // 分片路由键不在此时写入：统一延后到 DispatchEventToClients 注册循环完成后发布。
+    // 若逐 client 发布，后续 client 注册（计数递增/map 写入）期间，已发布 client 即可经
+    // FindRoutingContext 访问 ctx，与注册循环的写入并发（数据竞争/聚合提前完成）
     targets.emplace_back(session->GetCallback(), timeoutStrategy);
 }
 
@@ -374,7 +383,18 @@ void AuthCoordinator::DispatchEventToClients(const DispatchParams &params)
         ", subscribed=%{public}zu, sentClientCount=%{public}zu, defaultDenyCount=%{public}zu"
         ", degraded=%{public}zu, skipped=%{public}zu",
         params.eventInfo.GetEventId(), sessions.size(),
-        params.ctx.sentClientCount, params.ctx.defaultDenyCount, degraded, skipped);
+        params.ctx.sentClientCount.load(), params.ctx.defaultDenyCount.load(), degraded, skipped);
+    // P1-3 + 发布顺序: 分片路由键统一在全部 client 注册完成后写入。
+    // 注册期间（计数递增/clientAppInfos 写入）ctx 对外不可见：seqnum 为 per-client 递增
+    // 计数、可被已授权恶意 client 预测，若逐 client 发布，对方不等推送即可提前回填，
+    // FindRoutingContext 命中后与注册循环并发访问 ctx（数据竞争/聚合提前完成）。统一
+    // 发布后，注册完成前的提前回填只会查不到键（NOT_FOUND），窗口彻底关闭
+    for (size_t i = 0; i < params.result.seqnums.size() && i < params.result.clientIds.size(); ++i) {
+        std::string seqnumKey = MakeSeqnumKey(params.result.clientIds[i], params.result.seqnums[i]);
+        size_t shardIdx = GetSeqnumShardIndex(seqnumKey);
+        std::lock_guard<ffrt::mutex> lk(seqnumShards_[shardIdx].mutex);
+        seqnumShards_[shardIdx].seqnumToCtx[seqnumKey] = params.ctxPtr;
+    }
     PushEventsToClients(params.eventInfo, targets, params.result);
 }
 
@@ -437,12 +457,6 @@ void AuthCoordinator::HandleTimeoutClient(RoutingContext &ctx, const std::string
         // 超时且默认 ALLOW → 仅记 TIMEOUT，不影响聚合策略
         SGLOGW("timeout ALLOW client, record TIMEOUT, eventId=%{public}" PRId64 ", clientId=%{public}s"
             ", seqnum=%{public}" PRId64, ctx.eventId, clientId.c_str(), seqnum);
-    }
-    auto promiseIter = ctx.clientPromises.find(clientId);
-    if (promiseIter != ctx.clientPromises.end() && promiseIter->second != nullptr &&
-        ctx.satisfiedClientIds.find(clientId) == ctx.satisfiedClientIds.end()) {
-        ctx.satisfiedClientIds.insert(clientId);
-        promiseIter->second->set_value(strategy);
     }
 }
 
@@ -557,22 +571,22 @@ void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> pr
             return;  // guard 析构自动 DecrementActiveRequest（provider 为 null 时 guard 内部判空跳过）
         }
         // 直接用 ctxPtr 作为 dispatch 的工作 ctx，避免 local ctx 与 ctxPtr 之间的字段搬运
-        // RegisterNormalClient 同时写入 ctxPtr 字段（via params.ctx = *ctxPtr）和分片索引（via params.ctxPtr）
+        // RegisterNormalClient 写入 ctxPtr 字段（via params.ctx = *ctxPtr），分片索引由
+        // DispatchEventToClients 在注册循环完成后统一发布（via params.ctxPtr）
         auto ctxPtr = std::make_shared<RoutingContext>();
         ctxPtr->eventId = event.GetEventId();
         ctxPtr->beginTime = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         ctxPtr->eventContent = event.GetContent();
-        // eventMetadata 留空: SA 只把 seqnum 赋值到 AuthEvent.seqnum（见 PushEventsToClients），
-        // metadata 由消费方（另一仓）解析 seqnum 后自行填充；AuthEventInfo 无 metadata 字段，
-        // per-request 级别无法存储 per-client 的多值
         ctxPtr->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
         SGLOGD("routing context created, contentLen=%{public}zu", ctxPtr->eventContent.size());
         DispatchResult dispatchResult;
         DispatchParams params{event, *ctxPtr, dispatchResult, ctxPtr};
         DispatchEventToClients(params);
 
-        if (ctxPtr->sentClientCount == 0) {
+        // 用 seqnums 判"无订阅"而非 sentClientCount：分片键已发布，恶意 client 提前回填可
+        // 并发递减计数，误判会跳过 WaitForCompletion 的分片清理（路由键泄漏）
+        if (dispatchResult.seqnums.empty()) {
             SGLOGI("no subscribed client, default ALLOW, eventId=%{public}" PRId64,
                 event.GetEventId());
             ctxPtr->mergedAuthStrategy = AuthStrategy::ALLOW;
@@ -581,9 +595,10 @@ void AuthCoordinator::ProcessAuthResultAsync(sptr<AuthProviderSessionService> pr
             NotifyAuthResult(resultCallback, result, event.GetEventId());
             return;  // guard 析构自动 DecrementActiveRequest
         }
-        // Client 收到 OnAuthEvent 后调用 SetAuthResult，seqnumShards_ 已在 RegisterNormalClient 中写入
+        // Client 收到 OnAuthEvent 后调用 SetAuthResult，seqnumShards_ 已在 DispatchEventToClients
+        // 注册循环结束后统一写入，注册期间提前回填查不到键（NOT_FOUND）
         SGLOGI("routing context registered, sentClientCount=%{public}zu",
-            ctxPtr->sentClientCount);
+            ctxPtr->sentClientCount.load());
         // wait + timeout + notify + cleanup（ctxPtr 持有 shared_ptr 保证 ctx 存活）
         AuthResult result;
         WaitForCompletion(ctxPtr, result, dispatchResult.seqnums, dispatchResult.clientIds);
@@ -648,6 +663,8 @@ int32_t AuthCoordinator::RequestAuthResult(AuthProviderSessionService *provider,
 }
 
 // 双计数递减: sentClientCount-- + 若 DENY 策略则 defaultDenyCount--
+// 调用方（RecordClientResult，经 SetAuthResult）持 ctxMutex：check-then-decrement 在锁内
+// 串行安全；计数 atomic 化的原因见 RoutingContext 内注释（ffrt 侧存在锁外读取）
 void AuthCoordinator::DecrementCounters(RoutingContext &ctx, const std::string &clientId)
 {
     if (ctx.sentClientCount > 0) {
@@ -661,7 +678,7 @@ void AuthCoordinator::DecrementCounters(RoutingContext &ctx, const std::string &
     }
     SGLOGD("decrement counters, eventId=%{public}" PRId64 ", clientId=%{public}s"
         ", sentClientCount=%{public}zu, defaultDenyCount=%{public}zu",
-        ctx.eventId, clientId.c_str(), ctx.sentClientCount, ctx.defaultDenyCount);
+        ctx.eventId, clientId.c_str(), ctx.sentClientCount.load(), ctx.defaultDenyCount.load());
 }
 
 // 从严策略判定: 任一 DENY → 立即阻断；全部 ALLOW → 放行
@@ -706,17 +723,12 @@ std::shared_ptr<AuthCoordinator::RoutingContext> AuthCoordinator::FindRoutingCon
         std::lock_guard<ffrt::mutex> shardLock(seqnumShards_[shardIdx].mutex);
         auto it = seqnumShards_[shardIdx].seqnumToCtx.find(seqnumKey);
         if (it == seqnumShards_[shardIdx].seqnumToCtx.end()) {
-            // 从严策略下，首个DENY会立即触发 清理所有的 seqnumKey(包括未响应的client)；
-            // 或该 key 已被首次回填一次性消费（拒绝重复回填）。
-            // 迟到/重复的回填查不到 key -- 返回nullptr让上层跳过ha打点
+            // 从严策略下，首个DENY会立即触发 清理所有的 seqnumKey(包括未响应的client)
+            // 迟到的client回填会查不到key -- 这是正常竞态，返回nullptr让上层跳过ha打点
             SGLOGW("seqnumKey already cleaned, clientId=%{public}s, seqnum=%{public}" PRId64, clientId.c_str(), seqnum);
             return nullptr;
         }
         ctxPtr = it->second;  // 拷贝 shared_ptr，引用计数+1，ctx 生命周期延长到 SetAuthResult 结束
-        // 一次性消费：首次回填即移除路由项，同一 (clientId, seqnum) 的重复回填在分片查找处即被拒。
-        // 否则重复回填会重复 DecrementCounters 把 sentClientCount 提前清零，
-        // 聚合在未全响应时提前判全 ALLOW（认证绕过）。find+erase 同分片锁内原子完成，并发双消费不可能。
-        seqnumShards_[shardIdx].seqnumToCtx.erase(it);
     }  // 释放分片锁，其他 SetAuthResult 可并发查找
     SGLOGD("seqnumKey hit, clientId=%{public}s, seqnum=%{public}" PRId64 ", shardIdx=%{public}zu",
         clientId.c_str(), seqnum, shardIdx);
@@ -732,9 +744,8 @@ void AuthCoordinator::RecordClientResult(RoutingContext &ctx, const std::string 
             ", strategy=%{public}d", ctx.eventId, clientId.c_str(), static_cast<int32_t>(strategy));
         return;
     }
-    // clientId 去重（纵深防御，与 FindRoutingContext 的一次性消费互补）：同一 client 在同一
-    // 请求实例内只计一次回填。重复回填若再次 DecrementCounters/IncrementReply，会把
-    // sentClientCount 提前清零、聚合提前判全 ALLOW（认证绕过），并污染回填统计口径
+    // 幂等防护: 同一 client 重复回填（含恶意 client 在 400ms 窗口内重复使用同一 seqnum）
+    // 只记一次，防止 DecrementCounters 多减导致"全部完成"误判提前、漏掉其他 client 的意见
     if (ctx.clientResults.find(clientId) != ctx.clientResults.end()) {
         SGLOGW("duplicate client reply, skip, eventId=%{public}" PRId64 ", clientId=%{public}s"
             ", strategy=%{public}d", ctx.eventId, clientId.c_str(), static_cast<int32_t>(strategy));
@@ -742,19 +753,13 @@ void AuthCoordinator::RecordClientResult(RoutingContext &ctx, const std::string 
     }
     AuthEventStatistics::GetInstance().IncrementReply(ctx.eventId);
     ctx.clientResults[clientId] = strategy;
-    auto promiseIter = ctx.clientPromises.find(clientId);
-    if (promiseIter != ctx.clientPromises.end() && promiseIter->second != nullptr &&
-        ctx.satisfiedClientIds.find(clientId) == ctx.satisfiedClientIds.end()) {
-        ctx.satisfiedClientIds.insert(clientId);
-        promiseIter->second->set_value(strategy);
-    }
     DecrementCounters(ctx, clientId);
     EvaluateStrictPolicy(ctx, strategy, ctx.eventId, clientId);
     // ALLOW 回填但还有 pending client：聚合未完成，记录中间态便于排查"哪个 client 还没回填"
     if (strategy == AuthStrategy::ALLOW && !ctx.completed) {
         SGLOGI("allow received but still pending, eventId=%{public}" PRId64 ", clientId=%{public}s"
             ", sentClientCount=%{public}zu, defaultDenyCount=%{public}zu",
-            ctx.eventId, clientId.c_str(), ctx.sentClientCount, ctx.defaultDenyCount);
+            ctx.eventId, clientId.c_str(), ctx.sentClientCount.load(), ctx.defaultDenyCount.load());
     }
 }
 
@@ -795,12 +800,11 @@ int32_t AuthCoordinator::SetAuthResult(AuthEventSessionService *session, const A
     auto ctxPtr = FindRoutingContext(clientId, seqnum);
     if (ctxPtr == nullptr) {
         SGLOGW("SetAuthResult ctx not found, eventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64
-            " (key consumed by first reply, or already completed by strict DENY / timeout)",
-            eventId, clientId.c_str(), seqnum);
+            " (already completed by strict DENY or timeout)", eventId, clientId.c_str(), seqnum);
         return NOT_FOUND;
     }
-    // 回填绑定校验：回填必须命中其分发实例——eventId 与路由上下文一致（seqnum 已由一次性消费绑定）。
-    // 错配说明回填畸形/伪造，fail-closed 拒绝；该实例未收齐时最终按超时默认策略从严处理
+    // 回填绑定校验：回填必须命中其分发实例——eventId 与路由上下文一致（seqnum 已定位实例）。
+    // 错配说明回填畸形/伪造，fail-closed 拒绝
     if (ctxPtr->eventId != eventId) {
         SGLOGW("reply eventId mismatch, reject, replyEventId=%{public}" PRId64
             ", ctxEventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64,
@@ -815,7 +819,8 @@ int32_t AuthCoordinator::SetAuthResult(AuthEventSessionService *session, const A
     }
     SGLOGI("SetAuthResult done, eventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64
         ", strategy=%{public}d, sentClientCount=%{public}zu, defaultDenyCount=%{public}zu",
-        eventId, clientId.c_str(), seqnum, authStrategy, ctxPtr->sentClientCount, ctxPtr->defaultDenyCount);
+        eventId, clientId.c_str(), seqnum, authStrategy, ctxPtr->sentClientCount.load(),
+        ctxPtr->defaultDenyCount.load());
     return SUCCESS;
 }
 

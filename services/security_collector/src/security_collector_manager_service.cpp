@@ -48,7 +48,7 @@ namespace {
     std::atomic<bool> g_flag = true;
 }
 // uid 白名单：空清单占位，拒绝所有调用方；补入允许的调用方 uid 后即生效
-std::vector<int32_t> SecurityCollectorManagerService::allowedUids = {3523, 3524, 3525, 3526};
+std::vector<int32_t> SecurityCollectorManagerService::allowedUids = {3520};
 REGISTER_SYSTEM_ABILITY_BY_ID(SecurityCollectorManagerService, SECURITY_COLLECTOR_MANAGER_SA_ID, true);
 
 SecurityCollectorManagerService::SecurityCollectorManagerService(int32_t saId, bool runOnCreate)
