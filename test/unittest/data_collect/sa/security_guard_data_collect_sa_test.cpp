@@ -1433,6 +1433,28 @@ HWTEST_F(SecurityGuardDataCollectSaTest, CreateClient001, TestSize.Level0)
     EXPECT_EQ(result, BAD_PARAM);
 }
 
+HWTEST_F(SecurityGuardDataCollectSaTest, CreateClientDeathRecipientFail001, TestSize.Level0)
+{
+    sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());
+    sptr<DataCollectManagerService> service(
+        new(std::nothrow)DataCollectManagerService(DATA_COLLECT_MANAGER_SA_ID, true));
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventGroupConfig)
+        .WillRepeatedly([](const std::string &groupName, SecurityGuard::EventGroupCfg &config) {
+            config.permissionList.insert("ohos.permission.QUERY_AUDIT_EVENT");
+            config.eventList.insert(111);
+            return true;
+        });
+    EXPECT_CALL(*(AccessToken::AccessTokenKit::GetInterface()), VerifyAccessToken)
+        .WillRepeatedly(Return(AccessToken::PermissionState::PERMISSION_GRANTED));
+    EXPECT_CALL(*obj, AddDeathRecipient(_)).WillRepeatedly(Return(false));
+    int32_t result = service->CreatClient("auditGroup", "death_fail_client", obj);
+    EXPECT_EQ(result, FAILED);
+    auto sessionMap = AcquireDataSubscribeManager::GetInstance().GetAuditClientSessionMap();
+    EXPECT_EQ(sessionMap.find("death_fail_client"), sessionMap.end());
+    result = service->CreatClient("auditGroup", "death_fail_client", obj);
+    EXPECT_EQ(result, FAILED);
+}
+
 HWTEST_F(SecurityGuardDataCollectSaTest, CreateClient002, TestSize.Level0)
 {
     sptr<MockRemoteObject> obj(new (std::nothrow) MockRemoteObject());

@@ -104,6 +104,20 @@ HWTEST_F(SecurityGuardNapiTest, Subscribe01, TestSize.Level1)
     EXPECT_EQ(SecurityGuardSdkAdaptor::Subscribe(subscriber), SecurityGuard::NULL_OBJECT);
 }
 
+HWTEST_F(SecurityGuardNapiTest, DataCallbackRefcount01, TestSize.Level1)
+{
+    NapiRequestDataManager manager {};
+    napi_env env {};
+    EXPECT_EQ(manager.AddDataCallback(env), 1U);
+    EXPECT_EQ(manager.AddDataCallback(env), 2U);
+    EXPECT_TRUE(manager.GetDataCallback(env));
+    EXPECT_EQ(manager.DelDataCallback(env), 1U);
+    EXPECT_TRUE(manager.GetDataCallback(env));
+    EXPECT_EQ(manager.DelDataCallback(env), 0U);
+    EXPECT_FALSE(manager.GetDataCallback(env));
+    EXPECT_EQ(manager.DelDataCallback(env), 0U);
+}
+
 HWTEST_F(SecurityGuardNapiTest, UnSubscribe01, TestSize.Level1)
 {
     std::shared_ptr<SecurityCollector::ICollectorSubscriber> subscriber {};
