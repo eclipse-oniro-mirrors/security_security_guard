@@ -117,12 +117,12 @@ int32_t AuthProviderSubscribeClient::CreateProvider(AuthProviderCallback callbac
 int32_t AuthProviderSubscribeClient::RequestAuthResult(const AuthEventInfo &event,
     AuthResultCallback callback)
 {
-    SGLOGI("RequestAuthResult");
+    SGLOGD("RequestAuthResult eventId=%{public}" PRId64, event.GetEventId());
     // content 大小校验: 必须非空且不超过上限（常量与 SA 侧 ReadFromParcel 共用，勿改回局部魔法数）
     const std::string &content = event.GetContent();
     if (content.empty() || content.size() > AUTH_EVENT_CONTENT_MAX_LEN) {
-        SGLOGE("invalid content size=%{public}zu (must be in (0, %{public}zu])",
-            content.size(), AUTH_EVENT_CONTENT_MAX_LEN);
+        SGLOGE("eventId=%{public}" PRId64 " invalid content size=%{public}zu (must be in (0, %{public}zu])",
+            event.GetEventId(), content.size(), AUTH_EVENT_CONTENT_MAX_LEN);
         return AUTH_INVALID_PARAM;
     }
     sptr<AuthProviderSession> session {};

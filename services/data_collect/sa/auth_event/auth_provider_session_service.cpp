@@ -52,7 +52,7 @@ AuthProviderSessionService::AuthProviderSessionService(pid_t callerPid, int32_t 
 ErrCode AuthProviderSessionService::RequestAuthResult(const AuthEventInfo &event,
     const sptr<IRemoteObject> &resultCallback)
 {
-    SGLOGI("eventId=%{public}" PRId64 ", serviceId=%{public}s", event.GetEventId(), serviceId_.c_str());
+    SGLOGD("eventId=%{public}" PRId64 ", serviceId=%{public}s", event.GetEventId(), serviceId_.c_str());
     if (!IsValid()) {
         SGLOGE("provider is invalid");
         return BAD_PARAM;

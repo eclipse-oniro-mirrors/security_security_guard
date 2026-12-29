@@ -66,7 +66,7 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
     bool forceTimeout = fdp.ConsumeBool();
     // 随机开关: 是否构造有效 session 覆盖 SetAuthResult 主链路（FindRoutingContext 命中 + RecordClientResult）
     bool setupValidSession = fdp.ConsumeBool();
-    // 随机开关: 是否构造订阅 client 覆盖 RequestAuthResult 有 client 路径（sentClientCount>0 → WaitForCompletion）
+    // 随机开关: 是否构造订阅 client 覆盖 RequestAuthResult 有 client 路径（seqnums 非空 → WaitForCompletion）
     bool setupSubscribedClient = fdp.ConsumeBool();
 
     // 设置 ffrt mock 超时开关: true 时 wait_for 立即返回 timeout → 覆盖 HandleTimeout 全链路
@@ -99,7 +99,7 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
     sptr<IRemoteObject> providerRemote = nullptr;
     int32_t ret = coordinator.CreateAuthProvider(callerPid, callerUid, cb, serviceId, providerRemote);
 
-    // 可选: 构造订阅 client，覆盖 RequestAuthResult 有 client 路径（sentClientCount>0 → WaitForCompletion 主链路）
+    // 可选: 构造订阅 client，覆盖 RequestAuthResult 有 client 路径（seqnums 非空 → WaitForCompletion 主链路）
     AuthEventSessionService *subscribedSession = nullptr;
     if (setupSubscribedClient) {
         CreateClientParams cp;
@@ -123,8 +123,8 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
     if (ret == SUCCESS && providerRemote != nullptr) {
         auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
         // fuzz RequestAuthResult（有/无订阅 client 两条路径均覆盖）
-        // 有订阅 client: sentClientCount>0 → WaitForCompletion → 超时(g_forceTimeout)/ready 分支
-        // 无订阅 client: sentClientCount==0 → 默认 ALLOW → NotifyAuthResult
+        // 有订阅 client: seqnums 非空 → WaitForCompletion → 超时(g_forceTimeout)/ready 分支
+        // 无订阅 client: seqnums 为空 → 默认 ALLOW → NotifyAuthResult
         AuthEventInfo eventInfo(eventId, "v1", content);
         int32_t reqRet = coordinator.RequestAuthResult(provider, eventInfo, cb);
         (void)reqRet;
@@ -143,7 +143,6 @@ bool AuthCoordinatorFuzzTest(const uint8_t *data, size_t size)
         ctx->eventContent = content;
         ctx->beginTime = fdp.ConsumeIntegral<int64_t>();
         ctx->sentClientCount = 1;
-        ctx->clientPromises[clientId] = std::make_shared<ffrt::promise<AuthStrategy>>();
         ctx->clientTimeoutStrategies[clientId] =
             fdp.ConsumeBool() ? AuthStrategy::DENY : AuthStrategy::ALLOW;
         ctx->clientAppInfos[clientId] = {callerPid, callerUid, seqnum};
