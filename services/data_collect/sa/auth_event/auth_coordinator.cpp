@@ -706,12 +706,17 @@ std::shared_ptr<AuthCoordinator::RoutingContext> AuthCoordinator::FindRoutingCon
         std::lock_guard<ffrt::mutex> shardLock(seqnumShards_[shardIdx].mutex);
         auto it = seqnumShards_[shardIdx].seqnumToCtx.find(seqnumKey);
         if (it == seqnumShards_[shardIdx].seqnumToCtx.end()) {
-            // 从严策略下，首个DENY会立即触发 清理所有的 seqnumKey(包括未响应的client)
-            // 迟到的client回填会查不到key -- 这是正常竞态，返回nullptr让上层跳过ha打点
+            // 从严策略下，首个DENY会立即触发 清理所有的 seqnumKey(包括未响应的client)；
+            // 或该 key 已被首次回填一次性消费（拒绝重复回填）。
+            // 迟到/重复的回填查不到 key -- 返回nullptr让上层跳过ha打点
             SGLOGW("seqnumKey already cleaned, clientId=%{public}s, seqnum=%{public}" PRId64, clientId.c_str(), seqnum);
             return nullptr;
         }
         ctxPtr = it->second;  // 拷贝 shared_ptr，引用计数+1，ctx 生命周期延长到 SetAuthResult 结束
+        // 一次性消费：首次回填即移除路由项，同一 (clientId, seqnum) 的重复回填在分片查找处即被拒。
+        // 否则重复回填会重复 DecrementCounters 把 sentClientCount 提前清零，
+        // 聚合在未全响应时提前判全 ALLOW（认证绕过）。find+erase 同分片锁内原子完成，并发双消费不可能。
+        seqnumShards_[shardIdx].seqnumToCtx.erase(it);
     }  // 释放分片锁，其他 SetAuthResult 可并发查找
     SGLOGD("seqnumKey hit, clientId=%{public}s, seqnum=%{public}" PRId64 ", shardIdx=%{public}zu",
         clientId.c_str(), seqnum, shardIdx);
@@ -724,6 +729,14 @@ void AuthCoordinator::RecordClientResult(RoutingContext &ctx, const std::string 
 {
     if (ctx.completed) {
         SGLOGW("ctx already completed, skip late result, eventId=%{public}" PRId64 ", clientId=%{public}s"
+            ", strategy=%{public}d", ctx.eventId, clientId.c_str(), static_cast<int32_t>(strategy));
+        return;
+    }
+    // clientId 去重（纵深防御，与 FindRoutingContext 的一次性消费互补）：同一 client 在同一
+    // 请求实例内只计一次回填。重复回填若再次 DecrementCounters/IncrementReply，会把
+    // sentClientCount 提前清零、聚合提前判全 ALLOW（认证绕过），并污染回填统计口径
+    if (ctx.clientResults.find(clientId) != ctx.clientResults.end()) {
+        SGLOGW("duplicate client reply, skip, eventId=%{public}" PRId64 ", clientId=%{public}s"
             ", strategy=%{public}d", ctx.eventId, clientId.c_str(), static_cast<int32_t>(strategy));
         return;
     }
@@ -782,8 +795,17 @@ int32_t AuthCoordinator::SetAuthResult(AuthEventSessionService *session, const A
     auto ctxPtr = FindRoutingContext(clientId, seqnum);
     if (ctxPtr == nullptr) {
         SGLOGW("SetAuthResult ctx not found, eventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64
-            " (already completed by strict DENY or timeout)", eventId, clientId.c_str(), seqnum);
+            " (key consumed by first reply, or already completed by strict DENY / timeout)",
+            eventId, clientId.c_str(), seqnum);
         return NOT_FOUND;
+    }
+    // 回填绑定校验：回填必须命中其分发实例——eventId 与路由上下文一致（seqnum 已由一次性消费绑定）。
+    // 错配说明回填畸形/伪造，fail-closed 拒绝；该实例未收齐时最终按超时默认策略从严处理
+    if (ctxPtr->eventId != eventId) {
+        SGLOGW("reply eventId mismatch, reject, replyEventId=%{public}" PRId64
+            ", ctxEventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64,
+            eventId, ctxPtr->eventId, clientId.c_str(), seqnum);
+        return BAD_PARAM;
     }
     // P0-1: 用 ctx 自己的 ctxMutex 保护字段修改（per-request，不同 request 之间无竞争）
     std::lock_guard<ffrt::mutex> cvLock(ctxPtr->ctxMutex);

@@ -462,6 +462,38 @@ static std::shared_ptr<AuthCoordinator::RoutingContext> MakeRoutingContext(int64
     return ctx;
 }
 
+// 辅助: 把 ctx 以 (clientId, seqnum) 写入分片路由表（等价分发侧 RegisterNormalClient 的路由注册）
+static void RegisterSeqnumKey(const std::shared_ptr<AuthCoordinator::RoutingContext> &ctx,
+    const std::string &clientId, int64_t seqnum)
+{
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+    coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+}
+
+// 辅助: 创建真实 client session 并把 clientId_ 覆盖为指定值（对齐手工注册的路由 key）
+static AuthEventSessionService *MakeSessionWithClientId(const std::string &clientId, pid_t callerPid)
+{
+    CreateClientParams params;
+    params.callerPid = callerPid;
+    params.callerUid = static_cast<int32_t>(callerPid);
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = CreateRemoteObject();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    if (manager.CreateAuthEventClient(params, sessionRemote) != SUCCESS) {
+        return nullptr;
+    }
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    if (session != nullptr) {
+        session->clientId_ = clientId;
+    }
+    return session;
+}
+
 HWTEST_F(AuthCoordinatorTest, DispatchEventNoSession001, TestSize.Level0)
 {
     auto ctx = MakeRoutingContext(2001);
@@ -696,6 +728,23 @@ HWTEST_F(AuthCoordinatorTest, RecordClientResultAlreadySatisfied001, TestSize.Le
     EXPECT_EQ(ctx->clientResults["c1"], AuthStrategy::ALLOW);
 }
 
+HWTEST_F(AuthCoordinatorTest, RecordClientResultDuplicateGuard001, TestSize.Level0)
+{
+    // 纵深防御层：clientResults 已含该 client 时，重复回填不得再次递减计数/触发完成/重复计数。
+    // 若无此守卫，重复回填会把 sentClientCount 提前清零 → 聚合提前判全 ALLOW（认证绕过）
+    auto ctx = MakeRoutingContext(5004);
+    ctx->sentClientCount = 2;
+    ctx->clientPromises["dup_c1"] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientTimeoutStrategies["dup_c1"] = AuthStrategy::ALLOW;
+    ctx->clientResults["dup_c1"] = AuthStrategy::ALLOW;  // 该 client 已回填过
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.RecordClientResult(*ctx, "dup_c1", AuthStrategy::ALLOW);  // 重复回填
+    EXPECT_EQ(2u, ctx->sentClientCount);       // 未被二次递减
+    EXPECT_FALSE(ctx->completed);               // 未被提前完成
+    EXPECT_EQ(0u, ctx->satisfiedClientIds.size());  // per-client promise 未被重复满足
+    EXPECT_EQ(AuthStrategy::ALLOW, ctx->clientResults["dup_c1"]);  // 原结果未被覆盖
+}
+
 // ============== FindRoutingContext ==============
 
 HWTEST_F(AuthCoordinatorTest, FindRoutingContextNotFound001, TestSize.Level0)
@@ -785,6 +834,80 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultDeny001, TestSize.Level0)
         std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
         coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
     }
+}
+
+HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReplyRejected001, TestSize.Level0)
+{
+    // 安全回归（认证绕过防护）：c1 重放同一 (clientId, seqnum) 回填必须被拒。
+    // 修复前：路由项不消费，重复回填二次递减计数 → sentClientCount 提前清零 →
+    // 聚合在 c2 未回填时提前判全 ALLOW；修复后：首次回填即消费路由项，重放 NOT_FOUND
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string c1 = "dup_reply_c1";
+    std::string c2 = "dup_reply_c2";
+    int64_t seq1 = 6151;
+    int64_t seq2 = 6152;
+    auto ctx = MakeRoutingContext(6150);
+    ctx->sentClientCount = 2;
+    ctx->eventContent = "dup_reply";
+    ctx->beginTime = 1234567890;
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    for (const auto &c : {c1, c2}) {
+        ctx->clientPromises[c] = std::make_shared<ffrt::promise<AuthStrategy>>();
+        ctx->clientTimeoutStrategies[c] = AuthStrategy::ALLOW;
+    }
+    ctx->clientAppInfos[c1] = {7400, 7400, seq1};
+    ctx->clientAppInfos[c2] = {7401, 7401, seq2};
+    RegisterSeqnumKey(ctx, c1, seq1);
+    RegisterSeqnumKey(ctx, c2, seq2);
+    auto *session1 = MakeSessionWithClientId(c1, 7400);
+    ASSERT_NE(session1, nullptr);
+    auto *session2 = MakeSessionWithClientId(c2, 7401);
+    ASSERT_NE(session2, nullptr);
+
+    // 1. c1 首次回填 ALLOW：受理，聚合未完成（c2 仍未回填）
+    AuthEvent event1(6150);
+    event1.SetSeqnum(seq1);
+    EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session1, event1, AuthStrategy::ALLOW));
+    EXPECT_EQ(1u, ctx->sentClientCount);
+    EXPECT_FALSE(ctx->completed);
+    // 2. c1 重放同一回填：路由项已一次性消费 → NOT_FOUND，计数/状态/聚合承诺均不变
+    EXPECT_EQ(NOT_FOUND, coordinator.SetAuthResult(session1, event1, AuthStrategy::ALLOW));
+    EXPECT_EQ(1u, ctx->sentClientCount);            // 未被二次递减
+    EXPECT_FALSE(ctx->completed);                    // 未被提前完成
+    EXPECT_FALSE(ctx->resultPromiseSatisfied);      // 聚合未被提前满足（allow 提前返回被阻断）
+    // 3. c2 回填 DENY：从严策略照常生效——重复回填未能绕过阻断
+    AuthEvent event2(6150);
+    event2.SetSeqnum(seq2);
+    EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session2, event2, AuthStrategy::DENY));
+    EXPECT_EQ(AuthStrategy::DENY, ctx->mergedAuthStrategy);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+    // 路由项均被回填消费，无需清理
+}
+
+HWTEST_F(AuthCoordinatorTest, SetAuthResultEventIdMismatch001, TestSize.Level0)
+{
+    // 回填绑定校验：seqnum 命中但 eventId 与分发实例不一致 → fail-closed 拒绝，不记录不计数
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string c1 = "mismatch_c1";
+    int64_t seq1 = 6161;
+    auto ctx = MakeRoutingContext(6160);
+    ctx->sentClientCount = 1;
+    ctx->eventContent = "mismatch";
+    ctx->beginTime = 1234567890;
+    ctx->clientPromises[c1] = std::make_shared<ffrt::promise<AuthStrategy>>();
+    ctx->clientTimeoutStrategies[c1] = AuthStrategy::ALLOW;
+    RegisterSeqnumKey(ctx, c1, seq1);
+    auto *session = MakeSessionWithClientId(c1, 7450);
+    ASSERT_NE(session, nullptr);
+
+    AuthEvent event(6199);  // eventId 与 ctx(6160) 错配
+    event.SetSeqnum(seq1);
+    EXPECT_EQ(BAD_PARAM, coordinator.SetAuthResult(session, event, AuthStrategy::DENY));
+    EXPECT_EQ(1u, ctx->sentClientCount);       // 计数未动
+    EXPECT_TRUE(ctx->clientResults.empty());    // 未记录
+    EXPECT_FALSE(ctx->completed);               // 未完成
+    // 错配回填已消费路由项，无需清理
 }
 
 // ============== BuildAuthResult ==============
