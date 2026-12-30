@@ -32,6 +32,7 @@
 #include "auth_provider_callback_proxy.h"
 #include "auth_provider_session_service.h"
 #include "auth_result_callback_proxy.h"
+#include "config_data_manager.h"
 #include "i_auth_event_callback.h"
 #include "i_auth_result_callback.h"
 #include "ipc_skeleton.h"
@@ -639,6 +640,19 @@ int32_t AuthCoordinator::RequestAuthResult(AuthProviderSessionService *provider,
         }
         providerSptr = *iter;
     }
+    // 事件归属校验（fail-closed）：provider 仅可对配置中声明归属本 serviceId 的事件发起授权请求，
+    // 防止跨服务事件伪造（service A 的 provider 以 B 的事件发起授权，污染 B 的事件路由与统计）。
+    // 三类拒绝：事件未配置 / 配置未声明归属 serviceId / 归属与 provider 注册的 serviceId 不符。
+    EventCfg eventCfg {};
+    if (!ConfigDataManager::GetInstance().GetEventConfig(event.GetEventId(), eventCfg) ||
+        eventCfg.serviceId.empty() || eventCfg.serviceId != provider->GetServiceId()) {
+        SGLOGE("event ownership check failed, eventId=%{public}" PRId64
+            ", cfgServiceId=%{public}s, providerServiceId=%{public}s", event.GetEventId(),
+            eventCfg.serviceId.c_str(), provider->GetServiceId().c_str());
+        provider->DecrementActiveRequest();  // 回滚已递增的并发计数（与 not-found 路径同款）
+        AuthEventStatistics::GetInstance().IncrementRecvRequestReject(event.GetEventId());
+        return BAD_PARAM;
+    }
     int64_t eventId = event.GetEventId();
     SGLOGI("RequestAuthResult, eventId=%{public}" PRId64
         ", activeRequestCount=%{public}zu", eventId, provider->GetActiveRequestCount());
@@ -788,6 +802,14 @@ int32_t AuthCoordinator::SetAuthResult(AuthEventSessionService *session, const A
         SGLOGW("SetAuthResult ctx not found, eventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64
             " (already completed by strict DENY or timeout)", eventId, clientId.c_str(), seqnum);
         return NOT_FOUND;
+    }
+    // 回填绑定校验：回填必须命中其分发实例——eventId 与路由上下文一致（seqnum 已定位实例）。
+    // 错配说明回填畸形/伪造，fail-closed 拒绝
+    if (ctxPtr->eventId != eventId) {
+        SGLOGW("reply eventId mismatch, reject, replyEventId=%{public}" PRId64
+            ", ctxEventId=%{public}" PRId64 ", clientId=%{public}s, seqnum=%{public}" PRId64,
+            eventId, ctxPtr->eventId, clientId.c_str(), seqnum);
+        return BAD_PARAM;
     }
     // P0-1: 用 ctx 自己的 ctxMutex 保护字段修改（per-request，不同 request 之间无竞争）
     std::lock_guard<ffrt::mutex> cvLock(ctxPtr->ctxMutex);

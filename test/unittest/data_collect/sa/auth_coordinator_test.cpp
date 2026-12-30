@@ -32,6 +32,7 @@
 #include "auth_event_subscribe_manager.h"
 #include "auth_event_session_service.h"
 #include "auth_provider_session_service.h"
+#include "config_data_manager.h"
 #include "data_collect_manager_service.h"
 #include "i_auth_event_callback.h"
 #include "i_auth_provider_callback.h"
@@ -94,6 +95,16 @@ public:
         // token mock 单例跨用例共享：清遗留期望 + 建立确定性默认(放行)
         ClearTokenKitExpectations();
         SetTokenKitDefaultAllowed();
+        // config mock 单例跨用例共享：清遗留期望 + 建立确定性默认（事件存在且归属 "svc"，
+        // 与受理路径用例的 provider serviceId 一致）；拒绝/不匹配类用例用 EXPECT_CALL 覆写
+        testing::Mock::VerifyAndClearExpectations(&ConfigDataManager::GetInstance());
+        ON_CALL(ConfigDataManager::GetInstance(), GetEventConfig(_, _))
+            .WillByDefault([](int64_t eventId, EventCfg &cfg) {
+                (void)eventId;
+                cfg = EventCfg {};
+                cfg.serviceId = "svc";
+                return true;
+            });
         // ffrt mock 全局超时开关复位，避免上个用例强制 timeout 泄漏到本用例
         ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
     }
@@ -101,6 +112,8 @@ public:
     {
         // 兜底清理：token mock 期望 + ffrt 超时开关（ASSERT 提前退出时也执行）
         ClearTokenKitExpectations();
+        // config mock 期望归因到本用例（与 token mock 同款处理）
+        testing::Mock::VerifyAndClearExpectations(&ConfigDataManager::GetInstance());
         ffrt::g_forceFutureTimeout.store(false, std::memory_order_release);
         // 单例集合持有 sptr（含 mock 远端对象）：在本用例内清空，使 mock 于当前用例析构。
         // gMock 仅在 mock 析构时校验期望；若留到下一用例 SetUp 清空才析构，期望校验
@@ -484,6 +497,48 @@ static std::shared_ptr<AuthCoordinator::RoutingContext> MakeRoutingContext(int64
     auto ctx = std::make_shared<AuthCoordinator::RoutingContext>();
     ctx->eventId = eventId;
     return ctx;
+}
+
+// 辅助: 把 ctx 以 (clientId, seqnum) 写入分片路由表（等价分发侧注册循环的键发布）
+static void RegisterSeqnumKey(const std::shared_ptr<AuthCoordinator::RoutingContext> &ctx,
+    const std::string &clientId, int64_t seqnum)
+{
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+    coordinator.seqnumShards_[idx].seqnumToCtx[key] = ctx;
+}
+
+// 辅助: 从分片路由表移除 (clientId, seqnum) 键（用例收尾清理）
+static void UnregisterSeqnumKey(const std::string &clientId, int64_t seqnum)
+{
+    std::string key = AuthCoordinator::MakeSeqnumKey(clientId, seqnum);
+    size_t idx = AuthCoordinator::GetSeqnumShardIndex(key);
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
+    coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
+}
+
+// 辅助: 创建真实 client session 并把 clientId_ 覆盖为指定值（对齐手工注册的路由 key）
+static AuthEventSessionService *MakeSessionWithClientId(const std::string &clientId, pid_t callerPid)
+{
+    CreateClientParams params;
+    params.callerPid = callerPid;
+    params.callerUid = static_cast<int32_t>(callerPid);
+    params.timeoutAllowFlag = 1;
+    params.defaultTimeoutMs = TEST_DEFAULT_TIMEOUT_MS;
+    params.callback = CreateRemoteObject();
+    sptr<IRemoteObject> sessionRemote = nullptr;
+    auto &manager = AuthEventSubscribeManager::GetInstance();
+    if (manager.CreateAuthEventClient(params, sessionRemote) != SUCCESS) {
+        return nullptr;
+    }
+    auto *session = static_cast<AuthEventSessionService *>(sessionRemote.GetRefPtr());
+    if (session != nullptr) {
+        session->clientId_ = clientId;
+    }
+    return session;
 }
 
 HWTEST_F(AuthCoordinatorTest, DispatchEventNoSession001, TestSize.Level0)
@@ -906,6 +961,79 @@ HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReply001, TestSize.Level0)
         std::lock_guard<ffrt::mutex> lk(coordinator.seqnumShards_[idx].mutex);
         coordinator.seqnumShards_[idx].seqnumToCtx.erase(key);
     }
+}
+
+// 两 client 场景的重复回填安全回归（认证绕过防护，与上方单 client 幂等用例互补）：
+// c1 重放受理但幂等——计数不双减、聚合不提前完成、结果不被改写；c2 的真实 DENY 照常生效
+HWTEST_F(AuthCoordinatorTest, SetAuthResultDuplicateReplyIdempotent001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string c1 = "dup_idem_c1";
+    std::string c2 = "dup_idem_c2";
+    int64_t seq1 = 6151;
+    int64_t seq2 = 6152;
+    auto ctx = MakeRoutingContext(6150);
+    ctx->sentClientCount = 2;
+    ctx->eventContent = "dup_idem";
+    ctx->beginTime = 1234567890;
+    ctx->resultPromise = std::make_shared<ffrt::promise<AuthResult>>();
+    ctx->clientTimeoutStrategies[c1] = AuthStrategy::ALLOW;
+    ctx->clientTimeoutStrategies[c2] = AuthStrategy::ALLOW;
+    ctx->clientAppInfos[c1] = {7400, 7400, seq1};
+    ctx->clientAppInfos[c2] = {7401, 7401, seq2};
+    RegisterSeqnumKey(ctx, c1, seq1);
+    RegisterSeqnumKey(ctx, c2, seq2);
+    auto *session1 = MakeSessionWithClientId(c1, 7400);
+    ASSERT_NE(session1, nullptr);
+    auto *session2 = MakeSessionWithClientId(c2, 7401);
+    ASSERT_NE(session2, nullptr);
+
+    // 1. c1 首次回填 ALLOW：受理，聚合未完成（c2 仍未回填）
+    AuthEvent event1(6150);
+    event1.SetSeqnum(seq1);
+    EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session1, event1, AuthStrategy::ALLOW));
+    EXPECT_EQ(ctx->sentClientCount, 1u);
+    EXPECT_FALSE(ctx->completed);
+    // 2. c1 重放（改报 DENY）：受理但幂等——计数不双减、结果不覆盖、聚合承诺不提前满足
+    EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session1, event1, AuthStrategy::DENY));
+    EXPECT_EQ(ctx->sentClientCount, 1u);                     // 未被二次递减
+    EXPECT_EQ(ctx->clientResults.size(), 1u);               // 幂等不新增记录
+    EXPECT_EQ(ctx->clientResults[c1], AuthStrategy::ALLOW);  // 原结果不被重放覆盖
+    EXPECT_FALSE(ctx->completed);                            // 未被提前完成
+    EXPECT_FALSE(ctx->resultPromiseSatisfied);              // 提前 ALLOW 被阻断
+    // 3. c2 真实回填 DENY：从严策略照常生效
+    AuthEvent event2(6150);
+    event2.SetSeqnum(seq2);
+    EXPECT_EQ(SUCCESS, coordinator.SetAuthResult(session2, event2, AuthStrategy::DENY));
+    EXPECT_EQ(ctx->mergedAuthStrategy, AuthStrategy::DENY);
+    EXPECT_TRUE(ctx->completed);
+    EXPECT_TRUE(ctx->resultPromiseSatisfied);
+    UnregisterSeqnumKey(c1, seq1);
+    UnregisterSeqnumKey(c2, seq2);
+}
+
+// 回填绑定校验：seqnum 命中但 eventId 与分发实例不一致 → fail-closed 拒绝，不记录不计数
+HWTEST_F(AuthCoordinatorTest, SetAuthResultEventIdMismatch001, TestSize.Level0)
+{
+    auto &coordinator = AuthCoordinator::GetInstance();
+    std::string c1 = "mismatch_c1";
+    int64_t seq1 = 6161;
+    auto ctx = MakeRoutingContext(6160);
+    ctx->sentClientCount = 1;
+    ctx->eventContent = "mismatch";
+    ctx->beginTime = 1234567890;
+    ctx->clientTimeoutStrategies[c1] = AuthStrategy::ALLOW;
+    RegisterSeqnumKey(ctx, c1, seq1);
+    auto *session = MakeSessionWithClientId(c1, 7450);
+    ASSERT_NE(session, nullptr);
+
+    AuthEvent event(6199);  // eventId 与 ctx(6160) 错配
+    event.SetSeqnum(seq1);
+    EXPECT_EQ(BAD_PARAM, coordinator.SetAuthResult(session, event, AuthStrategy::DENY));
+    EXPECT_EQ(ctx->sentClientCount, 1u);       // 计数未动
+    EXPECT_TRUE(ctx->clientResults.empty());   // 未记录
+    EXPECT_FALSE(ctx->completed);              // 未完成
+    UnregisterSeqnumKey(c1, seq1);  // 错配回填不消费键，需手动清理
 }
 
 // 告警2回归: seqnum 为 per-client 递增计数、可被已授权客户端预测。恶意客户端在收到
@@ -1524,6 +1652,78 @@ HWTEST_F(AuthCoordinatorTest, RequestAuthResultProviderNotFound001, TestSize.Lev
     int32_t ret = coordinator.RequestAuthResult(orphan, event, nullptr);
     EXPECT_EQ(ret, BAD_PARAM);
     delete orphan;
+}
+
+// ============== RequestAuthResult 事件归属校验（fail-closed） ==============
+// 契约：provider 仅可对配置中声明归属本 serviceId 的事件发起授权请求；
+// 事件未配置 / 配置未声明归属 serviceId / 归属不符 → BAD_PARAM 且并发配额回滚无泄漏。
+
+HWTEST_F(AuthCoordinatorTest, RequestAuthResultEventNotConfigured001, TestSize.Level0)
+{
+    // 事件不在配置表（GetEventConfig 失败）→ 拒绝受理
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(8700, 8700, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    AuthEventInfo event(8701, "v1", "content");
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(event.GetEventId(), _))
+        .WillOnce(Return(false));
+    int32_t ret = coordinator.RequestAuthResult(provider, event, nullptr);
+    EXPECT_EQ(ret, BAD_PARAM);
+    EXPECT_EQ(0u, provider->GetActiveRequestCount());  // 拒绝路径并发配额已回滚，无泄漏
+}
+
+HWTEST_F(AuthCoordinatorTest, RequestAuthResultEventServiceIdMismatch001, TestSize.Level0)
+{
+    // 事件配置归属其他 serviceId → 跨服务事件伪造，拒绝受理
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(8710, 8710, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    AuthEventInfo event(8711, "v1", "content");
+    EventCfg cfg {};
+    cfg.serviceId = "other_svc";  // 与 provider 注册的 "svc" 不符
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(event.GetEventId(), _))
+        .WillOnce(DoAll(SetArgReferee<1>(cfg), Return(true)));
+    int32_t ret = coordinator.RequestAuthResult(provider, event, nullptr);
+    EXPECT_EQ(ret, BAD_PARAM);
+    EXPECT_EQ(0u, provider->GetActiveRequestCount());
+}
+
+HWTEST_F(AuthCoordinatorTest, RequestAuthResultEventServiceIdEmpty001, TestSize.Level0)
+{
+    // 配置未声明归属 serviceId（字段缺失）→ fail-closed 拒绝，任何 provider 均不可发布
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(8720, 8720, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    AuthEventInfo event(8721, "v1", "content");
+    EventCfg cfg {};  // serviceId 为空
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(event.GetEventId(), _))
+        .WillOnce(DoAll(SetArgReferee<1>(cfg), Return(true)));
+    int32_t ret = coordinator.RequestAuthResult(provider, event, nullptr);
+    EXPECT_EQ(ret, BAD_PARAM);
+    EXPECT_EQ(0u, provider->GetActiveRequestCount());
+}
+
+HWTEST_F(AuthCoordinatorTest, RequestAuthResultEventOwnershipMatch001, TestSize.Level0)
+{
+    // 事件配置归属本 provider（serviceId 一致）→ 正常受理进入路由
+    auto cb = CreateRemoteObject();
+    sptr<IRemoteObject> providerRemote = nullptr;
+    auto &coordinator = AuthCoordinator::GetInstance();
+    coordinator.CreateAuthProvider(8730, 8730, cb, "svc", providerRemote);
+    auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
+    AuthEventInfo event(8731, "v1", "content");
+    EventCfg cfg {};
+    cfg.serviceId = "svc";  // 与 provider 注册的 "svc" 一致
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(event.GetEventId(), _))
+        .WillOnce(DoAll(SetArgReferee<1>(cfg), Return(true)));
+    int32_t ret = coordinator.RequestAuthResult(provider, event, nullptr);
+    EXPECT_EQ(ret, SUCCESS);
 }
 
 // 回填边界契约：SetAuthResult 的 content/metadata 守卫与 provider 链路 AUTH_EVENT_CONTENT_MAX_LEN

@@ -23,6 +23,7 @@
 #include "auth_coordinator.h"
 #include "auth_event_info.h"
 #include "auth_provider_session_service.h"
+#include "config_data_manager.h"
 #include "data_collect_manager_service.h"
 #include "ipc_skeleton.h"
 #undef private
@@ -159,6 +160,12 @@ HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultPermissionNotRechecked
         .WillByDefault(Return(Security::AccessToken::PERMISSION_DENIED));
 
     AuthEventInfo event(7100, "v1", "content");
+    // 事件归属校验桩：事件 7100 配置归属本 provider（"svc_no_recheck"）——归属不符会被
+    // fail-closed 拒绝（BAD_PARAM）；本用例聚焦"权限不重查"语义，非归属校验
+    EventCfg cfg {};
+    cfg.serviceId = "svc_no_recheck";
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(event.GetEventId(), _))
+        .WillOnce(DoAll(SetArgReferee<1>(cfg), Return(true)));
     ErrCode reqRet = provider->RequestAuthResult(event, nullptr);
     EXPECT_EQ(reqRet, SUCCESS);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -189,6 +196,11 @@ HWTEST_F(AuthProviderSessionServiceTest, RequestAuthResultSuccess003, TestSize.L
     auto *provider = static_cast<AuthProviderSessionService *>(providerRemote.GetRefPtr());
     ASSERT_NE(provider, nullptr);
     AuthEventInfo event(7102, "v1", "content");
+    // 事件归属校验桩：事件 7102 配置归属本 provider（"svc_req_success"），见上用例注释
+    EventCfg cfg {};
+    cfg.serviceId = "svc_req_success";
+    EXPECT_CALL(ConfigDataManager::GetInstance(), GetEventConfig(event.GetEventId(), _))
+        .WillOnce(DoAll(SetArgReferee<1>(cfg), Return(true)));
     ErrCode reqRet = provider->RequestAuthResult(event, nullptr);
     EXPECT_EQ(reqRet, SUCCESS);
     // 等待 ffrt 异步任务完成（RequestAuthResult 内部 ffrt::submit）
