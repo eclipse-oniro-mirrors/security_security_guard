@@ -87,9 +87,14 @@ uint32_t NapiRequestDataManager::DelDataCallback(napi_env env)
 {
     std::lock_guard<ffrt::mutex> lock(envQuerierMutex_);
     auto iter = envQuerierMap_.find(env);
-    if (iter != envQuerierMap_.end()) {
-        envQuerierMap_.erase(iter);
+    if (iter == envQuerierMap_.end()) {
+        return 0;
     }
+    if (iter->second > 1) {
+        iter->second--;
+        return iter->second;
+    }
+    envQuerierMap_.erase(iter);
     return 0;
 }
  

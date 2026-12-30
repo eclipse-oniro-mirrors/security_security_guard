@@ -1182,7 +1182,16 @@ int32_t DataCollectManagerService::SetDeathCallBack(SgSubscribeEvent event, cons
         deathRecipient = deathRecipient_;
     }
     // AddDeathRecipient 是跨进程 IPC，放到锁外执行
-    callback->AddDeathRecipient(deathRecipient);
+    if (!callback->AddDeathRecipient(deathRecipient)) {
+        SGLOGE("AddDeathRecipient fail");
+        std::lock_guard<ffrt::mutex> lock(mutex_);
+        if (deathRecipient_ == deathRecipient) {
+            deathRecipient_ = nullptr;
+        }
+        event.ret = FAILED;
+        BigData::ReportSgSubscribeEvent(event);
+        return FAILED;
+    }
     return SUCCESS;
 }
 
