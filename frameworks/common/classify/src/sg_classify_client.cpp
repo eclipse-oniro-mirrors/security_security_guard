@@ -31,8 +31,7 @@
 
 #ifndef SECURITY_GUARD_TRIM_MODEL_ANALYSIS
 namespace {
-    // 本地等待兜底：服务端结果就绪即回调，本超时仅在回调丢失（SA 死亡、模型挂死等）时触发
-    constexpr int32_t TIMEOUT_REPLY = 16000;
+    constexpr int32_t TIMEOUT_REPLY = 15000;
 }
 
 using namespace OHOS;
